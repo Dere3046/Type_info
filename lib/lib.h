@@ -15,7 +15,7 @@
 #endif
 
 struct ti_nsent {
-	u32 name_off;
+	u32 hash;
 	u32 id;
 };
 

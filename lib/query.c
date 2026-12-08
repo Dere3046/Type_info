@@ -4,6 +4,7 @@
  */
 
 #include <linux/errno.h>
+#include <linux/limits.h>
 #include <linux/string.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
@@ -14,140 +15,122 @@
 #include "type_info.h"
 #include "reg.h"
 
-static const struct ti_ctx *q_ctx;
-
-static const struct btf_type *ctx_type(const struct ti_ctx *c, u32 id)
+static const struct ti_ctx *ctx_owner(const struct ti_ctx *c, u32 id)
 {
-	if (!id)
-		return NULL;
-	if (id <= c->cur.id_off) {
-		if (!c->base)
-			return NULL;
-		return ctx_type(c->base, id);
-	}
-	return btf_type(&c->cur, id);
-}
-
-static const struct ti_ctx *ctx_base_of(const struct ti_ctx *c)
-{
-	while (c->base)
+	while (c && id && id <= c->cur.id_off)
 		c = c->base;
 	return c;
 }
 
+static const struct btf_type *ctx_type_own(const struct ti_ctx *c, u32 id,
+					   const struct ti_ctx **owner)
+{
+	const struct ti_ctx *o = ctx_owner(c, id);
+
+	if (owner)
+		*owner = o;
+	return o ? btf_type(&o->cur, id) : NULL;
+}
+
+static const struct btf_type *ctx_type(const struct ti_ctx *c, u32 id)
+{
+	return ctx_type_own(c, id, NULL);
+}
+
 static const char *ctx_str(const struct ti_ctx *c, u32 off)
 {
-	const struct ti_ctx *b;
 	const char *s;
 
-	if (off < c->cur.str_base_off) {
-		b = ctx_base_of(c);
-		if (off >= b->cur.str_len)
-			return "";
-		s = btf_str(&b->cur, off);
-	} else {
-		s = btf_str(&c->cur, off);
-	}
+	while (c->base && off < c->cur.str_base_off)
+		c = c->base;
+	s = btf_str(&c->cur, off);
 	return s ? s : "";
 }
 
-static int ns_cmp(const void *a, const void *b)
+static u32 ti_str_hash(const char *s)
 {
-	const struct ti_nsent *x = a;
-	const struct ti_nsent *y = b;
+	u32 hash = 2166136261u;
 
-	return strcmp(ctx_str(q_ctx, x->name_off), ctx_str(q_ctx, y->name_off));
-}
-
-static int ns_key_cmp(const void *key, const void *elt)
-{
-	const char *name = key;
-	const struct ti_nsent *e = elt;
-
-	return strcmp(name, ctx_str(q_ctx, e->name_off));
-}
-
-static void ns_swap(struct ti_nsent *x, struct ti_nsent *y)
-{
-	struct ti_nsent t = *x;
-
-	*x = *y;
-	*y = t;
-}
-
-static void ns_sift(struct ti_nsent *a, u32 n, u32 root)
-{
-	for (;;) {
-		u32 l = root * 2 + 1;
-		u32 r = l + 1;
-		u32 m = root;
-
-		if (l < n && ns_cmp(&a[l], &a[m]) > 0)
-			m = l;
-		if (r < n && ns_cmp(&a[r], &a[m]) > 0)
-			m = r;
-		if (m == root)
-			break;
-		ns_swap(&a[root], &a[m]);
-		root = m;
+	while (*s) {
+		hash ^= (u8)*s++;
+		hash *= 16777619u;
 	}
-}
-
-static void ns_sort(struct ti_nsent *a, u32 n)
-{
-	u32 i;
-
-	for (i = n / 2; i-- > 0;)
-		ns_sift(a, n, i);
-	for (i = n - 1; i > 0; i--) {
-		ns_swap(&a[0], &a[i]);
-		ns_sift(a, i, 0);
-	}
-}
-
-static struct ti_nsent *ns_bsearch(const char *name, struct ti_nsent *a,
-				   u32 n)
-{
-	u32 lo = 0;
-	u32 hi = n;
-
-	while (lo < hi) {
-		u32 mid = lo + (hi - lo) / 2;
-		int c = ns_key_cmp(name, &a[mid]);
-
-		if (!c)
-			return &a[mid];
-		if (c < 0)
-			hi = mid;
-		else
-			lo = mid + 1;
-	}
-	return NULL;
+	return hash;
 }
 
 #define TI_STR_CAND	64
 
 static void ti_str_vote(u32 n, u32 l, u32 *cands, u32 *cnts, u32 *nc)
 {
-	u64 d;
+	u32 d;
+	u32 slot = TI_STR_CAND;
 	u32 i;
 
 	if (n <= l)
 		return;
-	d = (u64)n - l;
-	if (d < (1 << 20) || d >= (1 << 30))
+	d = n - l;
+	if (d < (1u << 20) || d >= (1u << 30))
 		return;
 	for (i = 0; i < *nc; i++) {
-		if (cands[i] == (u32)d) {
+		if (cnts[i] && cands[i] == d) {
 			cnts[i]++;
 			return;
 		}
+		if (!cnts[i])
+			slot = i;
 	}
-	if (*nc < TI_STR_CAND) {
-		cands[*nc] = (u32)d;
-		cnts[*nc] = 1;
-		(*nc)++;
+	if (slot == TI_STR_CAND && *nc < TI_STR_CAND)
+		slot = (*nc)++;
+	if (slot == TI_STR_CAND) {
+		for (i = 0; i < *nc; i++) {
+			if (!--cnts[i])
+				slot = i;
+		}
 	}
+	if (slot < TI_STR_CAND) {
+		cands[slot] = d;
+		cnts[slot] = 1;
+	}
+}
+
+static void ti_str_check(const struct btf_cursor *cur, u32 n, u32 base,
+			 u32 *hits, u32 *misses)
+{
+	u32 off;
+
+	if (n < base)
+		return;
+	off = n - base;
+	if (off < cur->str_len && cur->strs[off] &&
+	    (!off || !cur->strs[off - 1]))
+		(*hits)++;
+	else
+		(*misses)++;
+}
+
+static u32 ti_str_hits(const struct btf_cursor *cur, u32 base, u32 *misses)
+{
+	u32 hits = 0;
+	u32 i;
+
+	*misses = 0;
+	for (i = 1; i <= cur->type_cnt; i++) {
+		const struct btf_type *t = btf_type(cur, cur->id_off + i);
+		const struct btf_member *m;
+		u32 kind;
+		u32 j;
+
+		if (!t)
+			break;
+		ti_str_check(cur, t->name_off, base, &hits, misses);
+		kind = BTF_INFO_KIND(t->info);
+		if (kind != BTF_KIND_STRUCT && kind != BTF_KIND_UNION)
+			continue;
+		m = (const struct btf_member *)(t + 1);
+		for (j = 0; j < BTF_INFO_VLEN(t->info); j++)
+			ti_str_check(cur, m[j].name_off, base, &hits, misses);
+	}
+	return hits;
 }
 
 /* module blob private strings reference the build-time base string table:
@@ -161,9 +144,44 @@ static u32 ti_str_base_est(const struct ti_ctx *c)
 	u32 lcnt = 0;
 	u32 nc = 0;
 	u32 off = 0;
+	u32 max_n = 0;
 	u32 best = 0;
 	u32 bestcnt = 0;
+	bool tie = false;
+	u32 hits;
+	u32 misses;
 	u32 i;
+
+	if (!cur->str_len)
+		return 0;
+	for (i = 1; i <= cur->type_cnt; i++) {
+		const struct btf_type *t = btf_type(cur, cur->id_off + i);
+		const struct btf_member *m;
+		u32 kind;
+		u32 j;
+
+		if (!t)
+			break;
+		if (t->name_off > max_n)
+			max_n = t->name_off;
+		kind = BTF_INFO_KIND(t->info);
+		if (kind != BTF_KIND_STRUCT && kind != BTF_KIND_UNION)
+			continue;
+		m = (const struct btf_member *)(t + 1);
+		for (j = 0; j < BTF_INFO_VLEN(t->info); j++) {
+			if (m[j].name_off > max_n)
+				max_n = m[j].name_off;
+		}
+	}
+	if (max_n < (1u << 20))
+		return 0;
+	if (cur->str_base_off >= (1u << 20) &&
+	    max_n >= cur->str_base_off &&
+	    max_n - cur->str_base_off < cur->str_len) {
+		hits = ti_str_hits(cur, cur->str_base_off, &misses);
+		if (hits >= 2 && !misses)
+			return cur->str_base_off;
+	}
 
 	while (off < cur->str_len && lcnt < TI_STR_CAND) {
 		local[lcnt++] = off;
@@ -171,9 +189,6 @@ static u32 ti_str_base_est(const struct ti_ctx *c)
 			off++;
 		off++;
 	}
-	if (!lcnt)
-		return 0;
-
 	for (i = 1; i <= cur->type_cnt; i++) {
 		const struct btf_type *t = btf_type(cur, cur->id_off + i);
 		const struct btf_member *m;
@@ -183,8 +198,11 @@ static u32 ti_str_base_est(const struct ti_ctx *c)
 
 		if (!t)
 			break;
-		for (j = 0; j < lcnt; j++)
-			ti_str_vote(t->name_off, local[j], cands, cnts, &nc);
+		if (max_n - t->name_off < cur->str_len) {
+			for (j = 0; j < lcnt; j++)
+				ti_str_vote(t->name_off, local[j], cands, cnts,
+					    &nc);
+		}
 		kind = BTF_INFO_KIND(t->info);
 		if (kind != BTF_KIND_STRUCT && kind != BTF_KIND_UNION)
 			continue;
@@ -193,6 +211,8 @@ static u32 ti_str_base_est(const struct ti_ctx *c)
 		for (j = 0; j < vlen; j++) {
 			u32 k;
 
+			if (max_n - m[j].name_off >= cur->str_len)
+				continue;
 			for (k = 0; k < lcnt; k++)
 				ti_str_vote(m[j].name_off, local[k], cands,
 					    cnts, &nc);
@@ -202,9 +222,15 @@ static u32 ti_str_base_est(const struct ti_ctx *c)
 		if (cnts[i] > bestcnt) {
 			bestcnt = cnts[i];
 			best = cands[i];
+			tie = false;
+		} else if (cnts[i] && cnts[i] == bestcnt) {
+			tie = true;
 		}
 	}
-	if (bestcnt < 2)
+	if (!best || tie)
+		return 0;
+	hits = ti_str_hits(cur, best, &misses);
+	if (hits < 2 || misses)
 		return 0;
 	return best;
 }
@@ -223,19 +249,29 @@ static bool ti_root_is_vmlinux(const struct ti_ctx *c)
 int ti_ctx_init(struct ti_ctx *c, const void *blob, u32 size)
 {
 	struct ti_nsent *map;
+	u32 named = 0;
+	u32 cap = 16;
 	u32 i;
 	int ret;
 
 	if (!c)
 		return -EINVAL;
+	c->name_map = NULL;
+	c->name_cnt = 0;
 
 	ret = btf_open(blob, size, &c->cur);
 	if (ret)
 		return ret;
 
+	if (!c->base && c->cur.str_len && c->cur.strs[0]) {
+		btf_close(&c->cur);
+		return -EINVAL;
+	}
+
 	if (c->base) {
-		c->cur.id_off = c->base->cur.type_cnt;
-		c->cur.str_base_off = c->base->cur.str_len;
+		c->cur.id_off = c->base->cur.id_off + c->base->cur.type_cnt;
+		c->cur.str_base_off = c->base->cur.str_base_off +
+				      c->base->cur.str_len;
 		if (ti_root_is_vmlinux(c)) {
 			u32 B = ti_str_base_est(c);
 
@@ -246,25 +282,52 @@ int ti_ctx_init(struct ti_ctx *c, const void *blob, u32 size)
 		}
 	}
 
-	map = vmalloc(sizeof(*map) * c->cur.type_cnt);
+	for (i = 1; i <= c->cur.type_cnt; i++) {
+		const struct btf_type *t = btf_type(&c->cur, c->cur.id_off + i);
+
+		if (ctx_str(c, t->name_off)[0])
+			named++;
+	}
+	if (!named)
+		return 0;
+	while (cap < named + (named >> 1) + 1)
+		cap <<= 1;
+	map = vzalloc(sizeof(*map) * cap);
 	if (!map) {
 		btf_close(&c->cur);
 		return -ENOMEM;
 	}
-	for (i = 0; i < c->cur.type_cnt; i++) {
-		const struct btf_type *t;
+	for (i = 1; i <= c->cur.type_cnt; i++) {
+		const struct btf_type *t = btf_type(&c->cur, c->cur.id_off + i);
+		const char *name = ctx_str(c, t->name_off);
+		u32 hash;
+		u32 slot;
 
-		t = btf_type(&c->cur, c->cur.id_off + 1 + i);
-		map[i].name_off = t->name_off;
-		map[i].id = c->cur.id_off + 1 + i;
+		if (!name[0])
+			continue;
+		hash = ti_str_hash(name);
+		slot = hash & (cap - 1);
+		while (map[slot].id) {
+			const struct ti_nsent *e = &map[slot];
+			const struct btf_type *et;
+
+			if (e->hash == hash) {
+				et = btf_type(&c->cur, e->id);
+				if (BTF_INFO_KIND(et->info) ==
+				    BTF_INFO_KIND(t->info) &&
+				    !strcmp(name, ctx_str(c, et->name_off)))
+					break;
+			}
+			slot = (slot + 1) & (cap - 1);
+		}
+		if (map[slot].id)
+			continue;
+		map[slot].hash = hash;
+		map[slot].id = c->cur.id_off + i;
 	}
 
-	q_ctx = c;
-	ns_sort(map, c->cur.type_cnt);
-	q_ctx = NULL;
-
 	c->name_map = map;
-	c->name_cnt = c->cur.type_cnt;
+	c->name_cnt = cap;
 	return 0;
 }
 
@@ -292,9 +355,11 @@ int ti_ctx_open(const void *blob, u32 size, struct ti_ctx **out)
 
 void ti_ctx_close(struct ti_ctx *ctx)
 {
-	if (!ctx)
+	if (!ctx || ctx == ti_base())
 		return;
 	vfree(ctx->name_map);
+	ctx->name_map = NULL;
+	ctx->name_cnt = 0;
 	btf_close(&ctx->cur);
 #ifdef CONFIG_TI_DWARF
 	ti_dw_free(ctx->dw);
@@ -306,27 +371,27 @@ void ti_ctx_close(struct ti_ctx *ctx)
 static int ti_name_own(const struct ti_ctx *ctx, const char *name,
 		       u32 kind_mask, u32 *out)
 {
-	struct ti_nsent *hit;
-	u32 i;
+	u32 hash;
+	u32 slot;
 
-	q_ctx = ctx;
-	hit = ns_bsearch(name, ctx->name_map, ctx->name_cnt);
-	q_ctx = NULL;
-	if (!hit)
+	if (!ctx->name_map || !ctx->name_cnt || !name[0])
 		return -ENOENT;
-	i = hit - ctx->name_map;
-	while (i > 0 &&
-	       !strcmp(name, ctx_str(ctx, ctx->name_map[i - 1].name_off)))
-		i--;
-	for (; i < ctx->name_cnt &&
-	       !strcmp(name, ctx_str(ctx, ctx->name_map[i].name_off)); i++) {
+	hash = ti_str_hash(name);
+	slot = hash & (ctx->name_cnt - 1);
+	while (ctx->name_map[slot].id) {
+		const struct ti_nsent *e = &ctx->name_map[slot];
 		const struct btf_type *t;
 
-		t = btf_type(&ctx->cur, ctx->name_map[i].id);
-		if (kind_mask && !(kind_mask & BIT(BTF_INFO_KIND(t->info))))
-			continue;
-		*out = ctx->name_map[i].id;
-		return 0;
+		if (e->hash == hash) {
+			t = btf_type(&ctx->cur, e->id);
+			if ((!kind_mask ||
+			     (kind_mask & BIT(BTF_INFO_KIND(t->info)))) &&
+			    !strcmp(name, ctx_str(ctx, t->name_off))) {
+				*out = e->id;
+				return 0;
+			}
+		}
+		slot = (slot + 1) & (ctx->name_cnt - 1);
 	}
 	return -ENOENT;
 }
@@ -349,7 +414,6 @@ int ti_type_by_name(const struct ti_ctx *ctx, const char *name,
 		const struct ti_ctx *kb = ti_base();
 		const struct ti_ctx *c;
 		u32 bid;
-		u32 mid;
 		int br;
 
 		/* kernel reference is always vmlinux. remap only when the
@@ -358,15 +422,9 @@ int ti_type_by_name(const struct ti_ctx *ctx, const char *name,
 		c = ctx;
 		while (c->base)
 			c = c->base;
-		if (c == kb && kb->cur.type_cnt) {
+		if (ctx != kb && c == kb && kb->cur.type_cnt) {
 			br = ti_name_own(kb, name, kind_mask, &bid);
 			if (!br) {
-				/* module blob also defines it: keep own
-				 * unless the definitions match in size */
-				if (!ti_name_own(ctx, name, kind_mask, &mid) &&
-				    ti_type_size(ctx, mid) !=
-					    ti_type_size(kb, bid))
-					return -ENOENT;
 				*out = bid;
 				return 0;
 			}
@@ -385,30 +443,58 @@ int ti_type_by_name(const struct ti_ctx *ctx, const char *name,
 
 u32 ti_type_size(const struct ti_ctx *ctx, u32 id)
 {
-	const struct btf_type *t;
-	u32 kind;
+	u64 mult = 1;
+	u32 sz = 0;
+	int depth;
 	int idx;
 
 	idx = ti_reg_id_to_idx(id);
 	if (idx >= 0)
 		return ti_reg_size(idx);
-
-	t = ctx_type(ctx, id);
-	if (!t)
+	if (!ctx)
 		return 0;
-	kind = BTF_INFO_KIND(t->info);
 
-	switch (kind) {
-	case BTF_KIND_PTR:
-		return sizeof(void *);
-	case BTF_KIND_ARRAY: {
-		const struct btf_array *a = (const struct btf_array *)(t + 1);
+	for (depth = 0; depth < 64; depth++) {
+		const struct btf_type *t;
 
-		return ti_type_size(ctx, a->type) * a->nelems;
+		if (ti_follow(ctx, id, &id))
+			return 0;
+		t = ctx_type_own(ctx, id, NULL);
+		if (!t)
+			return 0;
+		switch (BTF_INFO_KIND(t->info)) {
+		case BTF_KIND_ARRAY: {
+			const struct btf_array *a;
+
+			a = (const struct btf_array *)(t + 1);
+			if (!a->nelems || mult > U32_MAX / a->nelems)
+				return 0;
+			mult *= a->nelems;
+			id = a->type;
+			continue;
+		}
+		case BTF_KIND_PTR:
+			sz = sizeof(void *);
+			break;
+		case BTF_KIND_INT:
+		case BTF_KIND_STRUCT:
+		case BTF_KIND_UNION:
+		case BTF_KIND_ENUM:
+		case BTF_KIND_ENUM64:
+		case BTF_KIND_FLOAT:
+		case BTF_KIND_DATASEC:
+			sz = t->size;
+			break;
+		default:
+			return 0;
+		}
+		break;
 	}
-	default:
-		return t->size;
-	}
+	if (depth == 64)
+		return 0;
+	if (sz && mult > U32_MAX / sz)
+		return 0;
+	return (u32)(mult * sz);
 }
 
 int ti_follow(const struct ti_ctx *ctx, u32 id, u32 *out)
@@ -416,6 +502,8 @@ int ti_follow(const struct ti_ctx *ctx, u32 id, u32 *out)
 	u32 cur = id;
 	int depth = 0;
 
+	if (!ctx || !out)
+		return -EINVAL;
 	if (ti_reg_id_to_idx(id) >= 0) {
 		*out = id;
 		return 0;
@@ -442,20 +530,29 @@ int ti_follow(const struct ti_ctx *ctx, u32 id, u32 *out)
 	return 0;
 }
 
-static int ti_member_flat_count(const struct ti_ctx *ctx, u32 id, int depth)
+static int ti_member_flat_count(const struct ti_ctx *ctx, u32 id, u32 depth,
+				u32 *seen, u32 *budget)
 {
+	const struct ti_ctx *owner;
 	const struct btf_type *t;
 	const struct btf_member *m;
 	u32 kind;
 	u32 vlen;
-	u32 n = 0;
 	u32 i;
+	int n = 0;
+	int ret;
 
 	if (depth > 8)
 		return 0;
-	if (ti_follow(ctx, id, &id))
-		return 0;
-	t = ctx_type(ctx, id);
+	ret = ti_follow(ctx, id, &id);
+	if (ret)
+		return ret;
+	for (i = 0; i < depth; i++) {
+		if (seen[i] == id)
+			return 0;
+	}
+	seen[depth] = id;
+	t = ctx_type_own(ctx, id, &owner);
 	if (!t)
 		return 0;
 	kind = BTF_INFO_KIND(t->info);
@@ -464,31 +561,38 @@ static int ti_member_flat_count(const struct ti_ctx *ctx, u32 id, int depth)
 	vlen = BTF_INFO_VLEN(t->info);
 	m = (const struct btf_member *)(t + 1);
 	for (i = 0; i < vlen; i++) {
-		const struct btf_type *mt;
-		u32 mttype;
+		const struct btf_type *mt = NULL;
+		u32 ft;
+		int cn = 1;
 
-		mttype = m[i].type;
-		mt = ctx_type(ctx, mttype);
-		if (mt && !ctx_str(ctx, m[i].name_off)[0] &&
-		    (BTF_INFO_KIND(mt->info) == BTF_KIND_STRUCT ||
-		     BTF_INFO_KIND(mt->info) == BTF_KIND_UNION)) {
-			u32 cn = ti_member_flat_count(ctx, mttype, depth + 1);
-
-			if (cn)
-				n += cn;
-			else
-				n++;
-			continue;
+		if (!*budget)
+			return -ELOOP;
+		(*budget)--;
+		if (!ctx_str(owner, m[i].name_off)[0] &&
+		    !ti_follow(ctx, m[i].type, &ft))
+			mt = ctx_type(ctx, ft);
+		if (mt && (BTF_INFO_KIND(mt->info) == BTF_KIND_STRUCT ||
+			   BTF_INFO_KIND(mt->info) == BTF_KIND_UNION)) {
+			cn = ti_member_flat_count(ctx, ft, depth + 1, seen,
+						  budget);
+			if (cn < 0)
+				return cn;
+			if (!cn)
+				cn = 1;
 		}
-		n++;
+		if (cn > INT_MAX - n)
+			return -EOVERFLOW;
+		n += cn;
 	}
 	return n;
 }
 
 static int ti_member_flat_at(const struct ti_ctx *ctx, u32 id, u32 *widx,
 			     u32 target, const char **name, u32 *type,
-			     u32 *bit_off, u32 *bit_sz, int depth)
+			     u32 *bit_off, u32 *bit_sz, u32 depth, u32 *seen,
+			     u32 *budget)
 {
+	const struct ti_ctx *owner;
 	const struct btf_type *t;
 	const struct btf_member *m;
 	u32 kind;
@@ -499,7 +603,12 @@ static int ti_member_flat_at(const struct ti_ctx *ctx, u32 id, u32 *widx,
 		return -ELOOP;
 	if (ti_follow(ctx, id, &id))
 		return -ENOENT;
-	t = ctx_type(ctx, id);
+	for (i = 0; i < depth; i++) {
+		if (seen[i] == id)
+			return -ELOOP;
+	}
+	seen[depth] = id;
+	t = ctx_type_own(ctx, id, &owner);
 	if (!t)
 		return -ENOENT;
 	kind = BTF_INFO_KIND(t->info);
@@ -508,11 +617,16 @@ static int ti_member_flat_at(const struct ti_ctx *ctx, u32 id, u32 *widx,
 	vlen = BTF_INFO_VLEN(t->info);
 	m = (const struct btf_member *)(t + 1);
 	for (i = 0; i < vlen; i++) {
-		const struct btf_type *mt;
-		u32 mttype;
+		const struct btf_type *mt = NULL;
+		u32 ft = m[i].type;
 		u32 base_off;
 		u32 base_sz;
+		int cn = 0;
+		int ret;
 
+		if (!*budget)
+			return -ELOOP;
+		(*budget)--;
 		if (BTF_INFO_KFLAG(t->info)) {
 			base_off = BTF_MEMBER_BIT_OFF(m[i].offset);
 			base_sz = BTF_MEMBER_BIT_SZ(m[i].offset);
@@ -520,17 +634,27 @@ static int ti_member_flat_at(const struct ti_ctx *ctx, u32 id, u32 *widx,
 			base_off = m[i].offset;
 			base_sz = 0;
 		}
-		mttype = m[i].type;
-		mt = ctx_type(ctx, mttype);
-		if (mt && !ctx_str(ctx, m[i].name_off)[0] &&
-		    (BTF_INFO_KIND(mt->info) == BTF_KIND_STRUCT ||
-		     BTF_INFO_KIND(mt->info) == BTF_KIND_UNION) &&
-		    ti_member_flat_count(ctx, mttype, depth + 1)) {
-			int ret = ti_member_flat_at(ctx, mttype, widx, target,
-						    name, type, bit_off,
-						    bit_sz, depth + 1);
-
+		if (!ctx_str(owner, m[i].name_off)[0] &&
+		    !ti_follow(ctx, m[i].type, &ft))
+			mt = ctx_type(ctx, ft);
+		if (mt && (BTF_INFO_KIND(mt->info) == BTF_KIND_STRUCT ||
+			   BTF_INFO_KIND(mt->info) == BTF_KIND_UNION)) {
+			cn = ti_member_flat_count(ctx, ft, depth + 1, seen,
+						  budget);
+			if (cn < 0)
+				return cn;
+		}
+		if (cn > 0) {
+			if (target - *widx >= (u32)cn) {
+				*widx += (u32)cn;
+				continue;
+			}
+			ret = ti_member_flat_at(ctx, ft, widx, target, name, type,
+						bit_off, bit_sz, depth + 1, seen,
+						budget);
 			if (!ret) {
+				if (*bit_off > U32_MAX - base_off)
+					return -EOVERFLOW;
 				*bit_off += base_off;
 				return 0;
 			}
@@ -540,9 +664,9 @@ static int ti_member_flat_at(const struct ti_ctx *ctx, u32 id, u32 *widx,
 		}
 		if (*widx == target) {
 			if (name)
-				*name = ctx_str(ctx, m[i].name_off);
+				*name = ctx_str(owner, m[i].name_off);
 			if (type)
-				*type = mttype;
+				*type = m[i].type;
 			*bit_off = base_off;
 			*bit_sz = base_sz;
 			return 0;
@@ -568,7 +692,8 @@ static int ti_scan_feature(const struct ti_ctx *ctx, u32 size, u32 vlen,
 	ranges[1][1] = ctx->cur.id_off;
 	for (r = 0; r < 2; r++) {
 		for (i = ranges[r][0]; i <= ranges[r][1]; i++) {
-			const struct btf_type *t = ctx_type(ctx, i);
+			const struct ti_ctx *owner;
+			const struct btf_type *t = ctx_type_own(ctx, i, &owner);
 			u32 kind;
 			u32 vlen_t;
 			const struct btf_member *m;
@@ -606,7 +731,7 @@ static int ti_scan_feature(const struct ti_ctx *ctx, u32 size, u32 vlen,
 					    bs != seq[j].bit_sz)
 						break;
 					if (seq[j].name &&
-					    strcmp(ctx_str(ctx,
+					    strcmp(ctx_str(owner,
 							   m[j].name_off),
 						   seq[j].name))
 						break;
@@ -640,6 +765,8 @@ int ti_type_by_seq(const struct ti_ctx *ctx, u32 size,
 
 int ti_member_count(const struct ti_ctx *ctx, u32 id)
 {
+	u32 seen[9];
+	u32 budget = 65536;
 	int idx;
 
 	if (!ctx)
@@ -649,13 +776,15 @@ int ti_member_count(const struct ti_ctx *ctx, u32 id)
 	if (idx >= 0)
 		return ti_reg_mem_count(idx);
 
-	return ti_member_flat_count(ctx, id, 0);
+	return ti_member_flat_count(ctx, id, 0, seen, &budget);
 }
 
 int ti_member_at(const struct ti_ctx *ctx, u32 id, u32 idx,
 		 const char **name, u32 *type, u32 *bit_off, u32 *bit_sz)
 {
+	u32 seen[9];
 	u32 widx = 0;
+	u32 budget = 65536;
 	int ridx;
 
 	if (!ctx || !bit_off || !bit_sz)
@@ -677,23 +806,24 @@ int ti_member_at(const struct ti_ctx *ctx, u32 id, u32 idx,
 
 	{
 		int r = ti_member_flat_at(ctx, id, &widx, idx, name, type,
-					  bit_off, bit_sz, 0);
+					  bit_off, bit_sz, 0, seen, &budget);
 
 		if (r)
 			return r;
 #ifdef CONFIG_TI_DWARF
 		if (ctx->dw && name) {
+			const struct ti_ctx *owner;
 			const struct btf_type *t;
 			const char *sname;
 			const char *dn;
 			u32 fid = id;
 
 			if (!ti_follow(ctx, fid, &fid))
-				t = ctx_type(ctx, fid);
+				t = ctx_type_own(ctx, fid, &owner);
 			else
 				t = NULL;
 			if (t) {
-				sname = ctx_str(ctx, t->name_off);
+				sname = ctx_str(owner, t->name_off);
 				dn = ti_dw_member_name(ctx->dw, sname,
 						       *bit_off, *bit_sz);
 				if (dn)
@@ -707,8 +837,9 @@ int ti_member_at(const struct ti_ctx *ctx, u32 id, u32 idx,
 
 static int ti_member_lookup(const struct ti_ctx *ctx, u32 id,
 			    const char *member, u32 *type_out, u32 *bit_off,
-			    u32 *bit_sz, int depth)
+			    u32 *bit_sz, u32 depth, u32 *seen, u32 *budget)
 {
+	const struct ti_ctx *owner;
 	const struct btf_type *t;
 	const struct btf_member *m;
 	u32 kind;
@@ -716,14 +847,21 @@ static int ti_member_lookup(const struct ti_ctx *ctx, u32 id,
 	u32 i;
 	int ret;
 
+	if (!member[0])
+		return -ENOENT;
 	if (depth > 8)
 		return -ELOOP;
 
 	ret = ti_follow(ctx, id, &id);
 	if (ret)
 		return ret;
+	for (i = 0; i < depth; i++) {
+		if (seen[i] == id)
+			return -ELOOP;
+	}
+	seen[depth] = id;
 
-	t = ctx_type(ctx, id);
+	t = ctx_type_own(ctx, id, &owner);
 	if (!t)
 		return -ENOENT;
 	kind = BTF_INFO_KIND(t->info);
@@ -733,7 +871,12 @@ static int ti_member_lookup(const struct ti_ctx *ctx, u32 id,
 	vlen = BTF_INFO_VLEN(t->info);
 	m = (const struct btf_member *)(t + 1);
 	for (i = 0; i < vlen; i++) {
-		if (strcmp(ctx_str(ctx, m[i].name_off), member))
+		const char *mname = ctx_str(owner, m[i].name_off);
+
+		if (!*budget)
+			return -ELOOP;
+		(*budget)--;
+		if (!mname[0] || strcmp(mname, member))
 			continue;
 		if (BTF_INFO_KFLAG(t->info)) {
 			*bit_off = BTF_MEMBER_BIT_OFF(m[i].offset);
@@ -753,42 +896,55 @@ static int ti_member_lookup(const struct ti_ctx *ctx, u32 id,
 		const struct btf_type *mt;
 		u32 toff;
 		u32 tsz;
-		u32 ttype;
+		u32 ft;
+		u32 inner_type;
 
-		if (ctx_str(ctx, m[i].name_off)[0])
+		if (!*budget)
+			return -ELOOP;
+		(*budget)--;
+		if (ctx_str(owner, m[i].name_off)[0])
 			continue;
-		ttype = m[i].type;
-		mt = ctx_type(ctx, ttype);
+		if (ti_follow(ctx, m[i].type, &ft))
+			continue;
+		mt = ctx_type(ctx, ft);
 		if (!mt)
 			continue;
 		kind = BTF_INFO_KIND(mt->info);
 		if (kind != BTF_KIND_STRUCT && kind != BTF_KIND_UNION)
 			continue;
-		ret = ti_member_lookup(ctx, ttype, member, NULL, &toff, &tsz,
-				       depth + 1);
-		if (ret)
+		ret = ti_member_lookup(ctx, ft, member, &inner_type, &toff,
+				       &tsz, depth + 1, seen, budget);
+		if (ret == -ENOENT)
 			continue;
+		if (ret)
+			return ret;
 		if (BTF_INFO_KFLAG(t->info)) {
-			*bit_off = BTF_MEMBER_BIT_OFF(m[i].offset) + toff;
-			*bit_sz = BTF_MEMBER_BIT_SZ(m[i].offset);
+			u32 base_off = BTF_MEMBER_BIT_OFF(m[i].offset);
+
+			if (toff > U32_MAX - base_off)
+				return -EOVERFLOW;
+			*bit_off = base_off + toff;
 		} else {
+			if (toff > U32_MAX - m[i].offset)
+				return -EOVERFLOW;
 			*bit_off = m[i].offset + toff;
-			*bit_sz = tsz;
 		}
+		*bit_sz = tsz;
 		if (type_out)
-			*type_out = ttype;
+			*type_out = inner_type;
 		return 0;
 	}
 
 #ifdef CONFIG_TI_DWARF
 	/* DWARF member table: names are always valid, offsets come from
 	 * the module's own compile-time layout */
-	if (ctx->dw) {
-		const char *sname = ctx_str(ctx, t->name_off);
+	if (!depth && ctx->dw) {
+		const char *sname = ctx_str(owner, t->name_off);
 		u32 d_off;
 		u32 d_sz;
 
-		if (!ti_dw_member_off(ctx->dw, sname, member, &d_off, &d_sz)) {
+		if (sname[0] &&
+		    !ti_dw_member_off(ctx->dw, sname, member, &d_off, &d_sz)) {
 			*bit_off = d_off;
 			*bit_sz = d_sz;
 			if (type_out)
@@ -803,6 +959,8 @@ static int ti_member_lookup(const struct ti_ctx *ctx, u32 id,
 int ti_member_off(const struct ti_ctx *ctx, u32 id, const char *member,
 		  u32 *bit_off, u32 *bit_sz)
 {
+	u32 seen[9];
+	u32 budget = 65536;
 	int idx;
 
 	if (!ctx || !member || !bit_off || !bit_sz)
@@ -812,12 +970,15 @@ int ti_member_off(const struct ti_ctx *ctx, u32 id, const char *member,
 	if (idx >= 0)
 		return ti_reg_member(idx, member, bit_off, bit_sz);
 
-	return ti_member_lookup(ctx, id, member, NULL, bit_off, bit_sz, 0);
+	return ti_member_lookup(ctx, id, member, NULL, bit_off, bit_sz, 0,
+				seen, &budget);
 }
 
 int ti_member_info(const struct ti_ctx *ctx, u32 id, const char *member,
 		   u32 *type, u32 *bit_off, u32 *bit_sz)
 {
+	u32 seen[9];
+	u32 budget = 65536;
 	int idx;
 
 	if (!ctx || !member || !type || !bit_off || !bit_sz)
@@ -829,26 +990,21 @@ int ti_member_info(const struct ti_ctx *ctx, u32 id, const char *member,
 		return ti_reg_member(idx, member, bit_off, bit_sz);
 	}
 
-	return ti_member_lookup(ctx, id, member, type, bit_off, bit_sz, 0);
+	return ti_member_lookup(ctx, id, member, type, bit_off, bit_sz, 0,
+				seen, &budget);
 }
 
 #ifdef CONFIG_TI_FUNC
-
-static const struct btf_cursor *ctx_cur_own(const struct ti_ctx *c, u32 id)
-{
-	if (id <= c->cur.id_off) {
-		if (!c->base)
-			return NULL;
-		return ctx_cur_own(c->base, id);
-	}
-	return &c->cur;
-}
 
 static int ti_func_proto_id(const struct ti_ctx *ctx, u32 id, u32 *proto_id)
 {
 	const struct btf_type *t;
 	u32 kind;
+	int ret;
 
+	ret = ti_follow(ctx, id, &id);
+	if (ret)
+		return ret;
 	t = ctx_type(ctx, id);
 	if (!t)
 		return -ENOENT;
@@ -887,6 +1043,7 @@ int ti_func_proto(const struct ti_ctx *ctx, u32 func_id, u32 *ret_type,
 int ti_func_param(const struct ti_ctx *ctx, u32 func_id, u32 idx,
 		  const char **name, u32 *type)
 {
+	const struct ti_ctx *owner;
 	const struct btf_type *t;
 	const struct btf_param *p;
 	u32 pid;
@@ -898,13 +1055,13 @@ int ti_func_param(const struct ti_ctx *ctx, u32 func_id, u32 idx,
 	ret = ti_func_proto_id(ctx, func_id, &pid);
 	if (ret)
 		return ret;
-	t = ctx_type(ctx, pid);
+	t = ctx_type_own(ctx, pid, &owner);
 	vlen = BTF_INFO_VLEN(t->info);
 	if (idx >= vlen)
 		return -ENOENT;
 	p = (const struct btf_param *)(t + 1);
 	if (name)
-		*name = ctx_str(ctx, p[idx].name_off);
+		*name = ctx_str(owner, p[idx].name_off);
 	if (type)
 		*type = p[idx].type;
 	return 0;
@@ -913,13 +1070,18 @@ int ti_func_param(const struct ti_ctx *ctx, u32 func_id, u32 idx,
 int ti_enum_at(const struct ti_ctx *ctx, u32 id, u32 idx,
 	       const char **name, s64 *val)
 {
+	const struct ti_ctx *owner;
 	const struct btf_type *t;
 	u32 kind;
 	u32 vlen;
+	int ret;
 
 	if (!ctx)
 		return -EINVAL;
-	t = ctx_type(ctx, id);
+	ret = ti_follow(ctx, id, &id);
+	if (ret)
+		return ret;
+	t = ctx_type_own(ctx, id, &owner);
 	if (!t)
 		return -ENOENT;
 	kind = BTF_INFO_KIND(t->info);
@@ -930,7 +1092,7 @@ int ti_enum_at(const struct ti_ctx *ctx, u32 id, u32 idx,
 		if (idx >= vlen)
 			return -ENOENT;
 		if (name)
-			*name = ctx_str(ctx, e[idx].name_off);
+			*name = ctx_str(owner, e[idx].name_off);
 		if (val)
 			*val = (s64)((u64)e[idx].val_hi32 << 32 |
 				    e[idx].val_lo32);
@@ -944,7 +1106,7 @@ int ti_enum_at(const struct ti_ctx *ctx, u32 id, u32 idx,
 		if (idx >= vlen)
 			return -ENOENT;
 		if (name)
-			*name = ctx_str(ctx, e[idx].name_off);
+			*name = ctx_str(owner, e[idx].name_off);
 		if (val)
 			*val = e[idx].val;
 	}
@@ -954,28 +1116,46 @@ int ti_enum_at(const struct ti_ctx *ctx, u32 id, u32 idx,
 int ti_enum_val(const struct ti_ctx *ctx, u32 id, const char *name,
 		s64 *val)
 {
+	const struct ti_ctx *owner;
+	const struct btf_type *t;
+	u32 kind;
 	u32 i;
+	int ret;
 
 	if (!ctx || !name || !val)
 		return -EINVAL;
-	if (!ctx_type(ctx, id))
+	ret = ti_follow(ctx, id, &id);
+	if (ret)
+		return ret;
+	t = ctx_type_own(ctx, id, &owner);
+	if (!t)
 		return -ENOENT;
-	for (i = 0;; i++) {
-		const char *mn;
-		s64 mv;
+	kind = BTF_INFO_KIND(t->info);
+	if (kind != BTF_KIND_ENUM && kind != BTF_KIND_ENUM64)
+		return -EINVAL;
+	for (i = 0; i < BTF_INFO_VLEN(t->info); i++) {
+		if (kind == BTF_KIND_ENUM64) {
+			const struct btf_enum64 *e;
 
-		if (ti_enum_at(ctx, id, i, &mn, &mv))
-			break;
-		if (!strcmp(name, mn)) {
-			*val = mv;
-			return 0;
+			e = (const struct btf_enum64 *)(t + 1);
+			if (strcmp(name, ctx_str(owner, e[i].name_off)))
+				continue;
+			*val = (s64)((u64)e[i].val_hi32 << 32 | e[i].val_lo32);
+		} else {
+			const struct btf_enum *e = (const struct btf_enum *)(t + 1);
+
+			if (strcmp(name, ctx_str(owner, e[i].name_off)))
+				continue;
+			*val = e[i].val;
 		}
+		return 0;
 	}
 	return -ENOENT;
 }
 
 int ti_type_raw(const struct ti_ctx *ctx, u32 id, struct ti_type_raw *out)
 {
+	const struct ti_ctx *owner;
 	const struct btf_cursor *cur;
 	const struct btf_type *t;
 	const u8 *end;
@@ -983,17 +1163,15 @@ int ti_type_raw(const struct ti_ctx *ctx, u32 id, struct ti_type_raw *out)
 
 	if (!ctx || !out)
 		return -EINVAL;
-	t = ctx_type(ctx, id);
+	t = ctx_type_own(ctx, id, &owner);
 	if (!t)
 		return -ENOENT;
-	cur = ctx_cur_own(ctx, id);
-	if (!cur)
-		return -ENOENT;
+	cur = &owner->cur;
 	kind = BTF_INFO_KIND(t->info);
 	out->kind = kind;
 	out->vlen = BTF_INFO_VLEN(t->info);
 	out->type = t->type;
-	out->name = ctx_str(ctx, t->name_off);
+	out->name = ctx_str(owner, t->name_off);
 	out->data = (const void *)(t + 1);
 	end = (const u8 *)cur->blob + cur->hdr_len + cur->type_off +
 	      cur->type_len;
