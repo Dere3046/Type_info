@@ -1,5 +1,12 @@
+KDIR := $(KDIR)
+MDIR := $(realpath $(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
+ODIR := $(MDIR)/out/$(VER)
+
+-include $(MDIR)/deps/KallRecon/deps.mk
+KR_OBJS := $(if $(DEPS_LIB_OBJS),$(addprefix deps/KallRecon/,$(DEPS_LIB_OBJS)),deps/KallRecon/lib/core.o deps/KallRecon/lib/access.o deps/KallRecon/lib/discover.o deps/KallRecon/lib/symbol.o deps/KallRecon/lib/slide.o deps/KallRecon/lib/fastboot.o deps/KallRecon/lib/hint.o deps/KallRecon/lib/variant.o deps/KallRecon/lib/anchor.o)
+
 obj-m := type_info.o
-type_info-objs := lib/port.o lib/btf.o lib/query.o lib/reg.o lib/lib.o lib/anchor.o lib/dwarf.o lib/slide.o src/main.o src/verify.o deps/KallRecon/lib/core.o deps/KallRecon/lib/anchor.o
+type_info-objs := lib/port.o lib/btf.o lib/query.o lib/reg.o lib/lib.o lib/anchor.o lib/dwarf.o lib/slide.o src/main.o src/verify.o $(KR_OBJS)
 
 ccflags-y += -std=gnu11
 ccflags-y += -Wno-declaration-after-statement
@@ -11,6 +18,10 @@ ccflags-y += -I$(src)/deps/KallRecon/lib
 
 ifeq ($(TI_PUBLIC_ANCHOR),1)
 ccflags-y += -DCONFIG_TI_PUBLIC_ANCHOR
+endif
+
+ifeq ($(TI_MOD_ANCHOR),1)
+ccflags-y += -DTI_MOD_ANCHOR
 endif
 
 ifeq ($(TI_FEATURE),1)
@@ -54,19 +65,15 @@ ifeq ($(TI_VERIFY),1)
 ccflags-y += -DCONFIG_TI_VERIFY
 endif
 
-KDIR := $(KDIR)
-MDIR := $(realpath $(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
-ODIR := $(MDIR)/out/$(VER)
-
 $(info -- KDIR: $(KDIR))
 $(info -- MDIR: $(MDIR))
 $(info -- ODIR: $(ODIR))
 
 all:
 	mkdir -p $(ODIR)
-	make -C $(KDIR) M=$(ODIR) src=$(MDIR) srcroot=$(MDIR) modules
+	$(MAKE) -C $(KDIR) M=$(ODIR) src=$(MDIR) srcroot=$(MDIR) modules
 clean:
-	make -C $(KDIR) M=$(ODIR) src=$(MDIR) srcroot=$(MDIR) clean
+	$(MAKE) -C $(KDIR) M=$(ODIR) src=$(MDIR) srcroot=$(MDIR) clean
 
 $(obj)/%.o: $(src)/%.c $(recordmcount_source) FORCE
 	$(call if_changed_rule,cc_o_c)
