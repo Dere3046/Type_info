@@ -37,6 +37,7 @@ struct ti_module_offs {
 	u32 off_btf_data_size;
 	u32 off_btf_base_data;
 	u32 off_btf_base_data_size;
+	bool has_state;
 };
 
 void ti_anchor_init(unsigned long (*resolve)(const char *name));
