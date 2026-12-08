@@ -10,31 +10,52 @@
 #include "btf.h"
 #include "port.h"
 
-static u32 btf_extra(u32 kind, u32 vlen)
+static int btf_extra(u32 kind, u32 vlen, u32 *out)
 {
 	switch (kind) {
 	case BTF_KIND_INT:
-		return sizeof(u32);
+		*out = sizeof(u32);
+		break;
+	case BTF_KIND_PTR:
+	case BTF_KIND_FWD:
+	case BTF_KIND_TYPEDEF:
+	case BTF_KIND_VOLATILE:
+	case BTF_KIND_CONST:
+	case BTF_KIND_RESTRICT:
+	case BTF_KIND_FUNC:
+	case BTF_KIND_FLOAT:
+	case BTF_KIND_TYPE_TAG:
+		*out = 0;
+		break;
 	case BTF_KIND_ENUM:
-		return vlen * sizeof(struct btf_enum);
+		*out = vlen * sizeof(struct btf_enum);
+		break;
 	case BTF_KIND_ARRAY:
-		return sizeof(struct btf_array);
+		*out = sizeof(struct btf_array);
+		break;
 	case BTF_KIND_STRUCT:
 	case BTF_KIND_UNION:
-		return vlen * sizeof(struct btf_member);
+		*out = vlen * sizeof(struct btf_member);
+		break;
 	case BTF_KIND_FUNC_PROTO:
-		return vlen * sizeof(struct btf_param);
+		*out = vlen * sizeof(struct btf_param);
+		break;
 	case BTF_KIND_VAR:
-		return sizeof(struct btf_var);
+		*out = sizeof(struct btf_var);
+		break;
 	case BTF_KIND_DATASEC:
-		return vlen * sizeof(struct btf_var_secinfo);
+		*out = vlen * sizeof(struct btf_var_secinfo);
+		break;
 	case BTF_KIND_DECL_TAG:
-		return sizeof(struct btf_decl_tag);
+		*out = sizeof(struct btf_decl_tag);
+		break;
 	case BTF_KIND_ENUM64:
-		return vlen * sizeof(struct btf_enum64);
+		*out = vlen * sizeof(struct btf_enum64);
+		break;
 	default:
-		return 0;
+		return -EINVAL;
 	}
+	return 0;
 }
 
 int btf_open(const void *blob, u32 size, struct btf_cursor *c)
@@ -43,21 +64,34 @@ int btf_open(const void *blob, u32 size, struct btf_cursor *c)
 	const char *base;
 	const char *p;
 	const char *end;
+	u32 avail;
 	u32 i;
+	int ret = -EINVAL;
 
-	memset(c, 0, sizeof(*c));
-	if (!blob || size < sizeof(struct btf_header))
+	if (c)
+		memset(c, 0, sizeof(*c));
+	if (!c || !blob || size < sizeof(struct btf_header))
 		return -EINVAL;
 
 	if (ti_safe_read(&h, blob, sizeof(h)))
-		return -EINVAL;
-	if (h.magic != BTF_MAGIC || h.version != 1 || h.hdr_len < sizeof(h))
-		return -EINVAL;
+		goto err;
+	if (h.magic != BTF_MAGIC || h.version != 1 || h.flags ||
+	    (h.type_off & 3) || (h.type_len & 3) ||
+	    h.hdr_len < sizeof(h) || (h.hdr_len & 3) || h.hdr_len > size)
+		goto err;
 
 	base = (const char *)blob + h.hdr_len;
-	if (h.type_off + h.type_len > size - h.hdr_len ||
-	    h.str_off + h.str_len > size - h.hdr_len)
-		return -EINVAL;
+	avail = size - h.hdr_len;
+	if ((u64)h.type_off + h.type_len > avail ||
+	    (u64)h.str_off + h.str_len > avail)
+		goto err;
+	if (h.str_len) {
+		char last;
+
+		if (ti_safe_read(&last, base + h.str_off + h.str_len - 1, 1) ||
+		    last != '\0')
+			goto err;
+	}
 
 	c->blob = blob;
 	c->blob_size = size;
@@ -74,44 +108,64 @@ int btf_open(const void *blob, u32 size, struct btf_cursor *c)
 		const struct btf_type *t = (const struct btf_type *)p;
 		u32 extra;
 
-		if (p + sizeof(*t) > end)
-			return -EINVAL;
-		extra = btf_extra(BTF_INFO_KIND(t->info), BTF_INFO_VLEN(t->info));
+		if ((size_t)(end - p) < sizeof(*t))
+			goto err;
+		if ((t->info & ~0x9f00ffffu) ||
+		    btf_extra(BTF_INFO_KIND(t->info),
+			      BTF_INFO_VLEN(t->info), &extra))
+			goto err;
+		if (extra > (size_t)(end - p) - sizeof(*t))
+			goto err;
 		p += sizeof(*t) + extra;
 		c->type_cnt++;
 		if (c->type_cnt > 0xfffff)
-			return -EINVAL;
+			goto err;
 	}
 	if (p != end)
-		return -EINVAL;
-	if (!c->type_cnt)
-		return -ENODATA;
+		goto err;
+	if (!c->type_cnt) {
+		ret = -ENODATA;
+		goto err;
+	}
 
 	c->type_offs = vmalloc(sizeof(u32) * c->type_cnt);
-	if (!c->type_offs)
-		return -ENOMEM;
+	if (!c->type_offs) {
+		ret = -ENOMEM;
+		goto err;
+	}
 
 	p = base + h.type_off;
 	for (i = 0; i < c->type_cnt; i++) {
 		const struct btf_type *t = (const struct btf_type *)p;
+		u32 extra;
 
-		c->type_offs[i] = p - (base + h.type_off);
-		p += sizeof(*t) + btf_extra(BTF_INFO_KIND(t->info), BTF_INFO_VLEN(t->info));
+		c->type_offs[i] = (u32)(p - (base + h.type_off));
+		if ((t->info & ~0x9f00ffffu) ||
+		    btf_extra(BTF_INFO_KIND(t->info),
+			      BTF_INFO_VLEN(t->info), &extra))
+			goto err;
+		p += sizeof(*t) + extra;
 	}
 	return 0;
+err:
+	vfree(c->type_offs);
+	memset(c, 0, sizeof(*c));
+	return ret;
 }
 
 void btf_close(struct btf_cursor *c)
 {
+	if (!c)
+		return;
 	vfree(c->type_offs);
-	c->type_offs = NULL;
+	memset(c, 0, sizeof(*c));
 }
 
 const struct btf_type *btf_type(const struct btf_cursor *c, u32 id)
 {
 	u32 i;
 
-	if (!id || id <= c->id_off)
+	if (!c || !c->type_offs || !id || id <= c->id_off)
 		return NULL;
 	i = id - c->id_off - 1;
 	if (i >= c->type_cnt)
@@ -122,7 +176,8 @@ const struct btf_type *btf_type(const struct btf_cursor *c, u32 id)
 
 const char *btf_str(const struct btf_cursor *c, u32 off)
 {
-	if (off < c->str_base_off || off - c->str_base_off >= c->str_len)
+	if (!c || !c->strs || off < c->str_base_off ||
+	    off - c->str_base_off >= c->str_len)
 		return NULL;
 	return c->strs + (off - c->str_base_off);
 }
