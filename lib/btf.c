@@ -58,6 +58,14 @@ static int btf_extra(u32 kind, u32 vlen, u32 *out)
 	return 0;
 }
 
+static int btf_type_extra(const struct btf_type *t, u32 *extra)
+{
+	if (t->info & ~BTF_INFO_VALID_MASK) {
+		return -EINVAL;
+	}
+	return btf_extra(BTF_INFO_KIND(t->info), BTF_INFO_VLEN(t->info), extra);
+}
+
 int btf_open(const void *blob, u32 size, struct btf_cursor *c)
 {
 	struct btf_header h;
@@ -68,29 +76,35 @@ int btf_open(const void *blob, u32 size, struct btf_cursor *c)
 	u32 i;
 	int ret = -EINVAL;
 
-	if (c)
+	if (c) {
 		memset(c, 0, sizeof(*c));
-	if (!c || !blob || size < sizeof(struct btf_header))
+	}
+	if (!c || !blob || size < sizeof(struct btf_header)) {
 		return -EINVAL;
+	}
 
-	if (ti_safe_read(&h, blob, sizeof(h)))
+	if (ti_safe_read(&h, blob, sizeof(h))) {
 		goto err;
+	}
 	if (h.magic != BTF_MAGIC || h.version != 1 || h.flags ||
 	    (h.type_off & 3) || (h.type_len & 3) ||
-	    h.hdr_len < sizeof(h) || (h.hdr_len & 3) || h.hdr_len > size)
+	    h.hdr_len < sizeof(h) || (h.hdr_len & 3) || h.hdr_len > size) {
 		goto err;
+	}
 
 	base = (const char *)blob + h.hdr_len;
 	avail = size - h.hdr_len;
 	if ((u64)h.type_off + h.type_len > avail ||
-	    (u64)h.str_off + h.str_len > avail)
+	    (u64)h.str_off + h.str_len > avail) {
 		goto err;
+	}
 	if (h.str_len) {
 		char last;
 
 		if (ti_safe_read(&last, base + h.str_off + h.str_len - 1, 1) ||
-		    last != '\0')
+		    last != '\0') {
 			goto err;
+		}
 	}
 
 	c->blob = blob;
@@ -108,21 +122,24 @@ int btf_open(const void *blob, u32 size, struct btf_cursor *c)
 		const struct btf_type *t = (const struct btf_type *)p;
 		u32 extra;
 
-		if ((size_t)(end - p) < sizeof(*t))
+		if ((size_t)(end - p) < sizeof(*t)) {
 			goto err;
-		if ((t->info & ~0x9f00ffffu) ||
-		    btf_extra(BTF_INFO_KIND(t->info),
-			      BTF_INFO_VLEN(t->info), &extra))
+		}
+		if (btf_type_extra(t, &extra)) {
 			goto err;
-		if (extra > (size_t)(end - p) - sizeof(*t))
+		}
+		if (extra > (size_t)(end - p) - sizeof(*t)) {
 			goto err;
+		}
 		p += sizeof(*t) + extra;
 		c->type_cnt++;
-		if (c->type_cnt > 0xfffff)
+		if (c->type_cnt > BTF_MAX_TYPE_CNT) {
 			goto err;
+		}
 	}
-	if (p != end)
+	if (p != end) {
 		goto err;
+	}
 	if (!c->type_cnt) {
 		ret = -ENODATA;
 		goto err;
@@ -140,10 +157,9 @@ int btf_open(const void *blob, u32 size, struct btf_cursor *c)
 		u32 extra;
 
 		c->type_offs[i] = (u32)(p - (base + h.type_off));
-		if ((t->info & ~0x9f00ffffu) ||
-		    btf_extra(BTF_INFO_KIND(t->info),
-			      BTF_INFO_VLEN(t->info), &extra))
+		if (btf_type_extra(t, &extra)) {
 			goto err;
+		}
 		p += sizeof(*t) + extra;
 	}
 	return 0;
@@ -155,8 +171,9 @@ err:
 
 void btf_close(struct btf_cursor *c)
 {
-	if (!c)
+	if (!c) {
 		return;
+	}
 	vfree(c->type_offs);
 	memset(c, 0, sizeof(*c));
 }
@@ -165,11 +182,13 @@ const struct btf_type *btf_type(const struct btf_cursor *c, u32 id)
 {
 	u32 i;
 
-	if (!c || !c->type_offs || !id || id <= c->id_off)
+	if (!c || !c->type_offs || !id || id <= c->id_off) {
 		return NULL;
+	}
 	i = id - c->id_off - 1;
-	if (i >= c->type_cnt)
+	if (i >= c->type_cnt) {
 		return NULL;
+	}
 	return (const struct btf_type *)((const char *)c->blob + c->hdr_len +
 					 c->type_off + c->type_offs[i]);
 }
@@ -177,7 +196,8 @@ const struct btf_type *btf_type(const struct btf_cursor *c, u32 id)
 const char *btf_str(const struct btf_cursor *c, u32 off)
 {
 	if (!c || !c->strs || off < c->str_base_off ||
-	    off - c->str_base_off >= c->str_len)
+	    off - c->str_base_off >= c->str_len) {
 		return NULL;
+	}
 	return c->strs + (off - c->str_base_off);
 }

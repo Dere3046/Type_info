@@ -22,6 +22,10 @@
 #include "reg.h"
 
 #define TI_BTF_MAX_SIZE	(64u << 20)
+#define TI_MOD_WIN_MAX	0x1000
+#define TI_MOD_ENUM_MAX	512
+#define TI_ASCII_MIN	0x20
+#define TI_ASCII_MAX	0x7e
 
 int ti_mod_anchor __used = 0;
 int ti_btf_mode __used = 0;
@@ -64,16 +68,18 @@ static bool ti_ker_addr(unsigned long v)
 static __nocfi int ti_call_register_nb(unsigned long fn,
 				       struct notifier_block *nb)
 {
-	if (!ti_ker_addr(fn))
+	if (!ti_ker_addr(fn)) {
 		return -EINVAL;
+	}
 	return ((int (*)(struct notifier_block *))fn)(nb);
 }
 
 static __nocfi int ti_call_unregister_nb(unsigned long fn,
 					 struct notifier_block *nb)
 {
-	if (!ti_ker_addr(fn))
+	if (!ti_ker_addr(fn)) {
 		return -EINVAL;
+	}
 	return ((int (*)(struct notifier_block *))fn)(nb);
 }
 
@@ -89,8 +95,9 @@ bool ti_ready(void)
 
 u32 ti_type_count(void)
 {
-	if (!READ_ONCE(ti_ready_flag))
+	if (!READ_ONCE(ti_ready_flag)) {
 		return 0;
+	}
 	return ti_base_ctx.cur.type_cnt;
 }
 
@@ -104,8 +111,9 @@ static void *ti_blob_dup(const void *src, u32 size)
 	void *p;
 
 	p = kvmalloc(size, GFP_KERNEL);
-	if (!p)
+	if (!p) {
 		return NULL;
+	}
 	if (ti_safe_read(p, src, size)) {
 		kvfree(p);
 		return NULL;
@@ -115,8 +123,9 @@ static void *ti_blob_dup(const void *src, u32 size)
 
 static void ti_mod_ent_free(struct ti_mod_ent *e)
 {
-	if (!e)
+	if (!e) {
 		return;
+	}
 	if (e->ctx && e->ctx->base && e->ctx->base != &ti_base_ctx) {
 		ti_ctx_close((struct ti_ctx *)e->ctx->base);
 		e->ctx->base = NULL;
@@ -130,8 +139,9 @@ static void ti_mod_ent_free(struct ti_mod_ent *e)
 static int ti_read_mod_name(const void *mod, char *buf, size_t len)
 {
 	if (!len || ti_safe_read(buf, (const char *)mod +
-				 ti_m_offs.off_name, len))
+				 ti_m_offs.off_name, len)) {
 		return -ENOENT;
+	}
 	buf[len - 1] = '\0';
 	return buf[0] ? 0 : -ENOENT;
 }
@@ -143,8 +153,9 @@ static void ti_mod_ent_add(struct ti_mod_ent *e)
 
 	mutex_lock(&ti_mod_lock);
 	for (i = 0; i < ti_mod_cnt; i++) {
-		if (strcmp(ti_mods[i].name, e->name))
+		if (strcmp(ti_mods[i].name, e->name)) {
 			continue;
+		}
 		ti_mod_ent_free(&ti_mods[i]);
 		ti_mods[i] = *e;
 		mutex_unlock(&ti_mod_lock);
@@ -154,8 +165,9 @@ static void ti_mod_ent_add(struct ti_mod_ent *e)
 		u32 ncap = ti_mod_cap ? ti_mod_cap * 2 : 8;
 
 		na = vmalloc(sizeof(*na) * ncap);
-		if (!na)
+		if (!na) {
 			goto out_fail;
+		}
 		if (ti_mods) {
 			memcpy(na, ti_mods, sizeof(*na) * ti_mod_cnt);
 			vfree(ti_mods);
@@ -178,12 +190,14 @@ static void ti_mod_ent_del(const char *name)
 
 	mutex_lock(&ti_mod_lock);
 	for (i = 0; i < ti_mod_cnt; i++) {
-		if (strcmp(ti_mods[i].name, name))
+		if (strcmp(ti_mods[i].name, name)) {
 			continue;
+		}
 		ti_mod_ent_free(&ti_mods[i]);
-		if (i + 1 < ti_mod_cnt)
+		if (i + 1 < ti_mod_cnt) {
 			memmove(&ti_mods[i], &ti_mods[i + 1],
 				sizeof(*ti_mods) * (ti_mod_cnt - i - 1));
+		}
 		ti_mod_cnt--;
 		break;
 	}
@@ -203,12 +217,15 @@ static int ti_mod_capture(struct module *mod)
 	bool has_distilled = false;
 	int ret;
 
-	if (!ti_m_offs_ok)
+	if (!ti_m_offs_ok) {
 		return 0;
-	if (!ti_m_offs.off_btf_data || !ti_m_offs.off_btf_data_size)
+	}
+	if (!ti_m_offs.off_btf_data || !ti_m_offs.off_btf_data_size) {
 		return 0;
-	if (ti_read_mod_name(mod, mname, sizeof(mname)))
+	}
+	if (ti_read_mod_name(mod, mname, sizeof(mname))) {
 		return 0;
+	}
 	if (ti_safe_read(&dptr, (const char *)mod +
 			 ti_m_offs.off_btf_data, sizeof(dptr)) ||
 	    ti_safe_read(&dsize, (const char *)mod +
@@ -219,8 +236,9 @@ static int ti_mod_capture(struct module *mod)
 	}
 
 	blob = ti_blob_dup((const void *)dptr, dsize);
-	if (!blob)
+	if (!blob) {
 		return 0;
+	}
 
 	mc = kzalloc(sizeof(*mc), GFP_KERNEL);
 	if (!mc) {
@@ -243,8 +261,9 @@ static int ti_mod_capture(struct module *mod)
 		bsize_ret = ti_safe_read(&bsize, (const char *)mod +
 					 ti_m_offs.off_btf_base_data_size,
 					 sizeof(bsize));
-		if (bptr_ret || bsize_ret || bptr || bsize)
+		if (bptr_ret || bsize_ret || bptr || bsize) {
 			has_distilled = true;
+		}
 		if (!bptr_ret && !bsize_ret && ti_ker_addr(bptr) && bsize &&
 		    bsize <= TI_BTF_MAX_SIZE) {
 			mid_blob = ti_blob_dup((const void *)bptr, bsize);
@@ -280,8 +299,9 @@ static int ti_mod_capture(struct module *mod)
 		return 0;
 	}
 	if (ti_btf_mode != TI_BTF_STANDALONE && !mc->base &&
-	    ti_base_ctx.cur.type_cnt)
+	    ti_base_ctx.cur.type_cnt) {
 		mc->base = &ti_base_ctx;
+	}
 
 	ret = ti_ctx_init(mc, blob, dsize);
 	if (ret) {
@@ -338,26 +358,33 @@ static bool ti_mod_offs_trusted(void)
 	char name[MODULE_NAME_LEN];
 	u32 i;
 
-	if (!ti_m_offs_ok || !self)
+	if (!ti_m_offs_ok || !self) {
 		return false;
+	}
 	/* a field past a page cannot be inside a struct module */
-	if (ti_m_offs.off_name < 8 || ti_m_offs.off_name > 0x1000)
+	if (ti_m_offs.off_name < 8 || ti_m_offs.off_name > TI_MOD_WIN_MAX) {
 		return false;
-	if (ti_m_offs.off_list < 8 || ti_m_offs.off_list > 0x1000)
+	}
+	if (ti_m_offs.off_list < 8 || ti_m_offs.off_list > TI_MOD_WIN_MAX) {
 		return false;
+	}
 	if (ti_safe_read(name, (const char *)self + ti_m_offs.off_name,
-			 sizeof(name)))
+			 sizeof(name))) {
 		return false;
+	}
 	for (i = 0; i < MODULE_NAME_LEN; i++) {
 		u8 c = name[i];
 
-		if (!c)
+		if (!c) {
 			break;
-		if (c < 0x20 || c > 0x7e)
+		}
+		if (c < TI_ASCII_MIN || c > TI_ASCII_MAX) {
 			return false;
+		}
 	}
-	if (!i || i >= MODULE_NAME_LEN)
+	if (!i || i >= MODULE_NAME_LEN) {
 		return false;
+	}
 	return !strcmp(name, KBUILD_MODNAME);
 }
 
@@ -367,13 +394,15 @@ static int ti_mod_notify(struct notifier_block *nb, unsigned long ev,
 	struct module *mod = data;
 	char mname[MODULE_NAME_LEN];
 
-	if (!mod || !ti_m_offs_ok)
+	if (!mod || !ti_m_offs_ok) {
 		return NOTIFY_DONE;
-	if (ev == MODULE_STATE_COMING)
+	}
+	if (ev == MODULE_STATE_COMING) {
 		ti_mod_capture(mod);
-	else if (ev == MODULE_STATE_GOING &&
-		 !ti_read_mod_name(mod, mname, sizeof(mname)))
+	} else if (ev == MODULE_STATE_GOING &&
+		   !ti_read_mod_name(mod, mname, sizeof(mname))) {
 		ti_mod_ent_del(mname);
+	}
 	return NOTIFY_DONE;
 }
 
@@ -383,10 +412,12 @@ static int ti_m_offs_field(u32 mod_id, const char *field, u32 *out)
 	u32 bit_off;
 	u32 bit_sz;
 
-	if (ti_member_off(&ti_base_ctx, mod_id, field, &bit_off, &bit_sz))
+	if (ti_member_off(&ti_base_ctx, mod_id, field, &bit_off, &bit_sz)) {
 		return -ENOENT;
-	if (bit_sz)
+	}
+	if (bit_sz) {
 		return -ENOENT;
+	}
 	*out = bit_off / 8;
 	return 0;
 }
@@ -403,18 +434,22 @@ static int ti_mod_offs_init(void)
 
 	ret = ti_type_by_name(&ti_base_ctx, "module", BIT(BTF_KIND_STRUCT),
 			      &mod_id);
-	if (ret)
+	if (ret) {
 		return ret;
+	}
 
 	ret = ti_m_offs_field(mod_id, "list", &ti_m_offs.off_list);
-	if (ret)
+	if (ret) {
 		return -ENOTSUPP;
+	}
 	ret = ti_m_offs_field(mod_id, "name", &ti_m_offs.off_name);
-	if (ret)
+	if (ret) {
 		return -ENOTSUPP;
+	}
 	ret = ti_m_offs_field(mod_id, "state", &ti_m_offs.off_state);
-	if (ret)
+	if (ret) {
 		return -ENOTSUPP;
+	}
 	ti_m_offs.has_state = true;
 
 	cl_off = 0;
@@ -423,10 +458,12 @@ static int ti_mod_offs_init(void)
 		cl_off = bit_off / 8;
 		if (!ti_type_by_name(&ti_base_ctx, "module_layout",
 				     BIT(BTF_KIND_STRUCT), &cl_id)) {
-			if (!ti_m_offs_field(cl_id, "base", &b_off))
+			if (!ti_m_offs_field(cl_id, "base", &b_off)) {
 				ti_m_offs.off_core_base = cl_off + b_off;
-			if (!ti_m_offs_field(cl_id, "size", &b_off))
+			}
+			if (!ti_m_offs_field(cl_id, "size", &b_off)) {
 				ti_m_offs.off_core_size = cl_off + b_off;
+			}
 		}
 	}
 
@@ -462,8 +499,9 @@ int ti_init(struct ti_resolver *res)
 	u32 size;
 	int ret;
 
-	if (!res || !res->name_to_addr)
+	if (!res || !res->name_to_addr) {
 		return -EINVAL;
+	}
 
 	mutex_lock(&ti_init_lock);
 	if (ti_ready_flag) {
@@ -499,12 +537,14 @@ int ti_init(struct ti_resolver *res)
 #ifdef TI_MOD_ANCHOR
 	if (ti_mod_anchor || !ti_base_ctx.cur.type_cnt || ti_mod_offs_init()) {
 		memset(&ti_m_offs, 0, sizeof(ti_m_offs));
-		if (ti_bootstrap_module(&ti_m_offs))
+		if (ti_bootstrap_module(&ti_m_offs)) {
 			pr_warn("[type_info] module anchor bootstrap failed\n");
+		}
 	}
 #endif
-	if (ti_m_offs.off_list && ti_m_offs.off_name)
+	if (ti_m_offs.off_list && ti_m_offs.off_name) {
 		ti_m_offs_ok = true;
+	}
 
 	ti_nb_register = ti_res_lookup("register_module_notifier");
 	ti_nb_unregister = ti_res_lookup("unregister_module_notifier");
@@ -512,10 +552,11 @@ int ti_init(struct ti_resolver *res)
 		pr_info("[type_info] module layout untrusted, "
 			"module btf disabled\n");
 	} else if (ti_nb_register && ti_nb_unregister) {
-		if (!ti_call_register_nb(ti_nb_register, &ti_mod_nb))
+		if (!ti_call_register_nb(ti_nb_register, &ti_mod_nb)) {
 			ti_nb_registered = true;
-		else
+		} else {
 			pr_warn("[type_info] module notifier register failed\n");
+		}
 	} else {
 		pr_info("[type_info] module notifier unavailable, "
 			"module btf disabled\n");
@@ -537,11 +578,13 @@ void ti_exit(void)
 		return;
 	}
 	WRITE_ONCE(ti_ready_flag, false);
-	if (ti_nb_registered)
+	if (ti_nb_registered) {
 		ti_call_unregister_nb(ti_nb_unregister, &ti_mod_nb);
+	}
 	mutex_lock(&ti_mod_lock);
-	for (i = 0; i < ti_mod_cnt; i++)
+	for (i = 0; i < ti_mod_cnt; i++) {
 		ti_mod_ent_free(&ti_mods[i]);
+	}
 	vfree(ti_mods);
 	ti_mods = NULL;
 	ti_mod_cnt = 0;
@@ -568,13 +611,15 @@ int ti_mod_lookup(const char *name, struct ti_ctx **out)
 	u32 i;
 	int ret = -ENOENT;
 
-	if (!name || !out)
+	if (!name || !out) {
 		return -EINVAL;
+	}
 	*out = NULL;
 	mutex_lock(&ti_mod_lock);
 	for (i = 0; i < ti_mod_cnt; i++) {
-		if (strcmp(ti_mods[i].name, name))
+		if (strcmp(ti_mods[i].name, name)) {
 			continue;
+		}
 		*out = ti_mods[i].ctx;
 		ret = 0;
 		break;
@@ -590,56 +635,68 @@ int ti_mod_enum(int (*cb)(const struct ti_module *m, void *arg), void *arg)
 	int ret = 0;
 
 	if (!cb || !ti_m_offs_ok || !ti_m_offs.off_list ||
-	    !ti_m_offs.off_name)
+	    !ti_m_offs.off_name) {
 		return -ENOENT;
-	if (!ti_mods_addr || !ti_ker_addr(ti_mods_addr))
+	}
+	if (!ti_mods_addr || !ti_ker_addr(ti_mods_addr)) {
 		return -ENOENT;
+	}
 
-	if (ti_safe_read(&cur, (void *)ti_mods_addr, 8))
+	if (ti_safe_read(&cur, (void *)ti_mods_addr, 8)) {
 		return -EIO;
+	}
 
-	while (cur != ti_mods_addr && i < 512) {
+	while (cur != ti_mods_addr && i < TI_MOD_ENUM_MAX) {
 		unsigned long base;
 		char nbuf[MODULE_NAME_LEN];
 		u32 csz;
 		struct ti_module m;
 
 		if (!ti_ker_addr(cur) || (cur & 7) ||
-		    cur < ti_m_offs.off_list)
+		    cur < ti_m_offs.off_list) {
 			return -EIO;
+		}
 		base = cur - ti_m_offs.off_list;
-		if (!ti_ker_addr(base) || (base & 7))
+		if (!ti_ker_addr(base) || (base & 7)) {
 			return -EIO;
+		}
 		memset(&m, 0, sizeof(m));
 		m.mod = (void *)base;
 		if (ti_safe_read(nbuf, (const char *)base + ti_m_offs.off_name,
-				 sizeof(nbuf)))
+				 sizeof(nbuf))) {
 			return -EIO;
+		}
 		nbuf[MODULE_NAME_LEN - 1] = '\0';
 		m.name = nbuf;
 		if (ti_m_offs.has_state) {
 			if (ti_safe_read(&m.state, (void *)(base +
-					   ti_m_offs.off_state), 4))
+					   ti_m_offs.off_state), 4)) {
 				return -EIO;
+			}
 		}
 		if (ti_m_offs.off_core_base && ti_m_offs.off_core_size) {
 			if (ti_safe_read(&m.core_base,
 					 (void *)(base +
-						  ti_m_offs.off_core_base), 8))
+						  ti_m_offs.off_core_base), 8)) {
 				return -EIO;
+			}
 			if (ti_safe_read(&csz, (void *)(base +
-						   ti_m_offs.off_core_size), 4))
+						   ti_m_offs.off_core_size), 4)) {
 				return -EIO;
+			}
 			m.core_size = csz;
 		}
 		ret = cb(&m, arg);
-		if (ret)
+		if (ret) {
 			return ret;
-		if (ti_safe_read(&cur, (void *)cur, 8))
+		}
+		if (ti_safe_read(&cur, (void *)cur, 8)) {
 			return -EIO;
+		}
 		i++;
 	}
-	if (cur != ti_mods_addr)
+	if (cur != ti_mods_addr) {
 		return -EIO;
+	}
 	return 0;
 }

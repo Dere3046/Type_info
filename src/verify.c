@@ -75,8 +75,9 @@ static u32 sb_str(struct sbuf *s, const char *str)
 
 static void sb_align_type(struct sbuf *s)
 {
-	while ((s->len - sizeof(struct btf_header)) & 3)
+	while ((s->len - sizeof(struct btf_header)) & 3) {
 		((u8 *)s->p)[s->len++] = 0;
+	}
 }
 
 static void sb_type(struct sbuf *s, u32 name_off, u32 info, u32 size,
@@ -85,8 +86,9 @@ static void sb_type(struct sbuf *s, u32 name_off, u32 info, u32 size,
 	sb_u32(s, name_off);
 	sb_u32(s, info);
 	sb_u32(s, size);
-	if (extra_len)
+	if (extra_len) {
 		sb_raw(s, extra, extra_len);
+	}
 }
 
 static void sb_hdr(struct sbuf *s, u32 type_off, u32 type_len, u32 str_len)
@@ -480,6 +482,11 @@ static void synth_check_split(const struct ti_ctx *c)
 	}
 }
 
+#define TI_EDGE_BLOB_SZ		64
+#define TI_EDGE_SYNTH_SZ	1024
+#define TI_EDGE_BAD_KIND	25
+#define TI_EDGE_LONG_NAME_LEN	65
+
 static void edge_hdr(void *blob, u32 hdr_len, u32 type_off,
 		     u32 type_len, u32 str_off, u32 str_len)
 {
@@ -506,8 +513,9 @@ static void verify_bad_btf(const void *blob, u32 size, const char *name)
 	CHECK(ret == -EINVAL && !c,
 	      "[type_info] edge: malformed %s ret=%d out=%d\n", name,
 	      ret, !!c);
-	if (c)
+	if (c) {
 		ti_ctx_close(c);
+	}
 }
 
 static void verify_edge_synth(void)
@@ -541,7 +549,7 @@ static void verify_edge_synth(void)
 	u32 bit_sz = 0;
 	int ret;
 
-	s.p = vmalloc(1024);
+	s.p = vmalloc(TI_EDGE_SYNTH_SZ);
 	if (!s.p) {
 		CHECK(0, "[type_info] edge: synth allocation failed\n");
 		return;
@@ -651,8 +659,9 @@ static void verify_edge_synth(void)
 		}
 		ret = ti_type_by_name(c, "edge_cycle_typedef", 0, &id);
 		type = 0;
-		if (!ret)
+		if (!ret) {
 			ret = ti_follow(c, id, &type);
+		}
 		CHECK(ret == -ELOOP,
 		      "[type_info] edge: typedef cycle ret=%d\n", ret);
 		ret = ti_type_by_name(c, "edge_cycle_array", 0, &id);
@@ -663,13 +672,26 @@ static void verify_edge_synth(void)
 				      &id);
 		bit_off = 0;
 		bit_sz = 0;
-		if (!ret)
+		if (!ret) {
 			ret = ti_member_off(c, id, "missing", &bit_off, &bit_sz);
+		}
 		CHECK(ret < 0,
 		      "[type_info] edge: anonymous cycle lookup ret=%d\n", ret);
 		ti_ctx_close(c);
 	}
 	vfree(s.p);
+}
+
+static void edge_put_int(void *blob, u32 info, u32 int_data)
+{
+	struct btf_type t;
+
+	memset(&t, 0, sizeof(t));
+	t.info = info;
+	t.size = 4;
+	memcpy((char *)blob + sizeof(struct btf_header), &t, sizeof(t));
+	memcpy((char *)blob + sizeof(struct btf_header) + sizeof(t),
+	       &int_data, sizeof(int_data));
 }
 
 static void verify_edge_malformed(void)
@@ -679,61 +701,46 @@ static void verify_edge_malformed(void)
 	u32 int_data = BIT(24) | 32;
 	u32 size;
 
-	blob = vmalloc(64);
+	blob = vmalloc(TI_EDGE_BLOB_SZ);
 	if (!blob) {
 		CHECK(0, "[type_info] edge: malformed allocation failed\n");
 		return;
 	}
-	memset(blob, 0, 64);
+	memset(blob, 0, TI_EDGE_BLOB_SZ);
 	edge_hdr(blob, sizeof(struct btf_header), 0, 0, 0, 0);
 	((struct btf_header *)blob)->flags = 1;
 	verify_bad_btf(blob, sizeof(struct btf_header), "nonzero hdr flags");
 
-	memset(blob, 0, 64);
+	memset(blob, 0, TI_EDGE_BLOB_SZ);
 	edge_hdr(blob, sizeof(struct btf_header), 0, 0, 0, 0);
-	memset(&t, 0, sizeof(t));
-	t.info = BIT(29) | T_INFO(BTF_KIND_INT, 0, 0);
-	t.size = 4;
-	memcpy((char *)blob + sizeof(struct btf_header), &t, sizeof(t));
-	memcpy((char *)blob + sizeof(struct btf_header) + sizeof(t),
-	       &int_data, sizeof(int_data));
+	edge_put_int(blob, BIT(29) | T_INFO(BTF_KIND_INT, 0, 0), int_data);
 	size = sizeof(struct btf_header) + sizeof(t) + sizeof(int_data) + 1;
 	((char *)blob)[size - 1] = 0;
 	edge_hdr(blob, sizeof(struct btf_header), 0,
 		 sizeof(t) + sizeof(int_data), sizeof(t) + sizeof(int_data), 1);
 	verify_bad_btf(blob, size, "reserved info bit");
 
-	memset(blob, 0, 64);
+	memset(blob, 0, TI_EDGE_BLOB_SZ);
 	edge_hdr(blob, sizeof(struct btf_header) + 2, 0, 0, 0, 0);
-	verify_bad_btf(blob, 64, "misaligned hdr_len");
+	verify_bad_btf(blob, TI_EDGE_BLOB_SZ, "misaligned hdr_len");
 
 	edge_hdr(blob, sizeof(struct btf_header) + 1, 0, 0, 0, 0);
 	verify_bad_btf(blob, sizeof(struct btf_header), "hdr_len");
 
-	memset(blob, 0, 64);
+	memset(blob, 0, TI_EDGE_BLOB_SZ);
 	edge_hdr(blob, sizeof(struct btf_header), 0xfffffff8u, 16, 0, 0);
 	verify_bad_btf(blob, sizeof(struct btf_header), "type range wrap");
 
-	memset(blob, 0, 64);
-	memset(&t, 0, sizeof(t));
-	t.info = T_INFO(BTF_KIND_INT, 0, 0);
-	t.size = 4;
-	memcpy((char *)blob + sizeof(struct btf_header), &t, sizeof(t));
-	memcpy((char *)blob + sizeof(struct btf_header) + sizeof(t),
-	       &int_data, sizeof(int_data));
+	memset(blob, 0, TI_EDGE_BLOB_SZ);
+	edge_put_int(blob, T_INFO(BTF_KIND_INT, 0, 0), int_data);
 	size = sizeof(struct btf_header) + sizeof(t) + sizeof(int_data) + 1;
 	((char *)blob)[size - 1] = 1;
 	edge_hdr(blob, sizeof(struct btf_header), 0, sizeof(t) + sizeof(int_data),
 	       sizeof(t) + sizeof(int_data), 1);
 	verify_bad_btf(blob, size, "unterminated strings");
 
-	memset(blob, 0, 64);
-	memset(&t, 0, sizeof(t));
-	t.info = T_INFO(BTF_KIND_INT, 0, 0);
-	t.size = 4;
-	memcpy((char *)blob + sizeof(struct btf_header), &t, sizeof(t));
-	memcpy((char *)blob + sizeof(struct btf_header) + sizeof(t),
-	       &int_data, sizeof(int_data));
+	memset(blob, 0, TI_EDGE_BLOB_SZ);
+	edge_put_int(blob, T_INFO(BTF_KIND_INT, 0, 0), int_data);
 	((char *)blob)[sizeof(struct btf_header) + sizeof(t) +
 		       sizeof(int_data)] = 'x';
 	((char *)blob)[sizeof(struct btf_header) + sizeof(t) +
@@ -743,10 +750,10 @@ static void verify_edge_malformed(void)
 		 sizeof(t) + sizeof(int_data), sizeof(t) + sizeof(int_data), 2);
 	verify_bad_btf(blob, size, "non-empty string at offset zero");
 
-	memset(blob, 0, 64);
+	memset(blob, 0, TI_EDGE_BLOB_SZ);
 	edge_hdr(blob, sizeof(struct btf_header), 0, 0, 0, 0);
 	memset(&t, 0, sizeof(t));
-	t.info = T_INFO(25, 0, 0);
+	t.info = T_INFO(TI_EDGE_BAD_KIND, 0, 0);
 	memcpy((char *)blob + sizeof(struct btf_header), &t, sizeof(t));
 	size = sizeof(struct btf_header) + sizeof(t) + 1;
 	edge_hdr(blob, sizeof(struct btf_header), 0, sizeof(t), sizeof(t), 1);
@@ -758,7 +765,7 @@ static void verify_edge_registry(void)
 {
 	struct ti_member_desc bad = { .name = NULL };
 	char name[32];
-	char long_name[65];
+	char long_name[TI_EDGE_LONG_NAME_LEN];
 	u64 added = 0;
 	int ret;
 	int a;
@@ -781,8 +788,9 @@ static void verify_edge_registry(void)
 		ret = ti_reg_struct("ti_edge_bad_member", 4, &bad, 1);
 		CHECK(ret == -EINVAL,
 		      "[type_info] edge: NULL member name ret=%d\n", ret);
-		if (ret != -EINVAL)
+		if (ret != -EINVAL) {
 			ti_unreg_struct("ti_edge_bad_member");
+		}
 	}
 
 	a = ti_reg_lookup("ti_edge_a");
@@ -810,13 +818,15 @@ static void verify_edge_registry(void)
 			}
 		}
 		for (i = 0; i < TI_REG_MAX_STRUCT; i++) {
-			if (ti_reg_lookup("ti_edge_a") == -ENOENT)
+			if (ti_reg_lookup("ti_edge_a") == -ENOENT) {
 				break;
+			}
 			ti_unreg_struct("ti_edge_a");
 		}
 		for (i = 0; i < TI_REG_MAX_STRUCT; i++) {
-			if (ti_reg_lookup("ti_edge_b") == -ENOENT)
+			if (ti_reg_lookup("ti_edge_b") == -ENOENT) {
 				break;
+			}
 			ti_unreg_struct("ti_edge_b");
 		}
 		CHECK(ti_reg_lookup("ti_edge_a") == -ENOENT &&
@@ -834,22 +844,26 @@ static void verify_edge_registry(void)
 		for (i = 0; i < TI_REG_MAX_STRUCT * 2; i++) {
 			scnprintf(name, sizeof(name), "ti_edge_fill_%u", i);
 			ret = ti_reg_lookup(name);
-			if (ret != -ENOENT)
+			if (ret != -ENOENT) {
 				continue;
+			}
 			ret = ti_reg_struct(name, 0, NULL, 0);
-			if (ret == -ENOSPC)
+			if (ret == -ENOSPC) {
 				break;
+			}
 			CHECK(!ret, "[type_info] edge: fill registry %u ret=%d\n",
 			      i, ret);
-			if (ret)
+			if (ret) {
 				break;
+			}
 			added |= 1ULL << i;
 		}
 		CHECK(ret == -ENOSPC,
 		      "[type_info] edge: registry overflow ret=%d\n", ret);
 		for (i = 0; i < TI_REG_MAX_STRUCT * 2; i++) {
-			if (!(added & (1ULL << i)))
+			if (!(added & (1ULL << i))) {
 				continue;
+			}
 			scnprintf(name, sizeof(name), "ti_edge_fill_%u", i);
 			ti_unreg_struct(name);
 			CHECK(ti_reg_lookup(name) == -ENOENT,
@@ -899,8 +913,9 @@ static void verify_synth(void)
 	verify_edge_cases();
 	base = synth_base(&bblob, &bsize, &id_off);
 	CHECK(base != NULL, "[type_info] synth: base build failed\n");
-	if (!base)
+	if (!base) {
 		return;
+	}
 	synth_check_base(base);
 
 	split = synth_split(base, id_off, &sblob, &ssize);
@@ -1487,10 +1502,11 @@ void ti_verify_ti(void)
 	verify_anchor();
 
 	mc = NULL;
-	if (!ti_mod_lookup("testmod", &mc))
+	if (!ti_mod_lookup("testmod", &mc)) {
 		verify_mod_cfg(mc);
-	else
+	} else {
 		pr_info("[type_info] testmod not captured yet\n");
+	}
 	ti_verify_reg();
 	verify_mod_enum();
 

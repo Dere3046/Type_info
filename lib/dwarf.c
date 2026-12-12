@@ -19,9 +19,39 @@
 
 #define TI_DW_MAX_STRUCT	512
 #define TI_DW_MAX_MEMBERS	2048
-#define TI_DW_MAX_ATTRS	64
+#define TI_DW_MAX_ATTRS		64
+#define TI_DW_MAX_DEPTH		16
 #define TI_DW_SCAN		(1 << 20)
 #define TI_DW_CHUNK		4096
+
+/* LEB128 bitfield constants */
+#define DW_LEB_PAYLOAD_MASK	0x7f
+#define DW_LEB_CONT_BIT		0x80
+#define DW_LEB_SIGN_BIT		0x40
+#define DW_LEB_TOP_SHIFT	63
+#define DW_LEB_TOP_UMASK	0x7e
+
+/* DWARF exprloc opcodes */
+#define DW_OP_addr		0x03
+#define DW_OP_constu		0x10
+#define DW_OP_consts		0x11
+#define DW_OP_plus_uconst	0x23
+#define DW_OP_lit0		0x30
+#define DW_OP_lit31		0x4f
+
+/* ELF64 / CU header constants */
+#define DW_ELF_EHDR_SZ		0x40
+#define DW_ELF_CLASS_64		2
+#define DW_ELF_DATA_LSB		1
+#define DW_ET_REL		1
+#define DW_EM_AARCH64		183
+#define DW_SHSTR_MAX		0x40000
+#define DW_SEC_MAX		0x1000000
+#define DW_RELA_ENT_SZ		24
+#define DW_UNIT_LEN_EXT		0xffffffffu
+#define DW_UT_COMPILE		0x01
+#define DW_UT_PARTIAL		0x03
+#define DW_ADDR_SZ_64		8
 
 /* DWARF constants */
 #define DW_TAG_structure_type	0x13
@@ -96,8 +126,9 @@ static u64 dw_rd64(const u8 *p)
 	u64 v = 0;
 	u32 i;
 
-	for (i = 0; i < 8; i++)
+	for (i = 0; i < 8; i++) {
 		v |= (u64)p[i] << (i * 8);
+	}
 	return v;
 }
 
@@ -113,8 +144,9 @@ static void dw_wr64(u8 *p, u64 v)
 {
 	u32 i;
 
-	for (i = 0; i < 8; i++)
+	for (i = 0; i < 8; i++) {
 		p[i] = v >> (i * 8);
+	}
 }
 
 static int dw_rd_uleb(const u8 **pp, const u8 *end, u64 *out)
@@ -125,15 +157,17 @@ static int dw_rd_uleb(const u8 **pp, const u8 *end, u64 *out)
 	while (*pp < end) {
 		u8 b = *(*pp)++;
 
-		if (shift == 63 && (b & 0x7e))
+		if (shift == DW_LEB_TOP_SHIFT && (b & DW_LEB_TOP_UMASK)) {
 			return -EINVAL;
-		v |= (u64)(b & 0x7f) << shift;
-		if (!(b & 0x80)) {
+		}
+		v |= (u64)(b & DW_LEB_PAYLOAD_MASK) << shift;
+		if (!(b & DW_LEB_CONT_BIT)) {
 			*out = v;
 			return 0;
 		}
-		if (shift == 63)
+		if (shift == DW_LEB_TOP_SHIFT) {
 			return -EINVAL;
+		}
 		shift += 7;
 	}
 	return -EINVAL;
@@ -146,19 +180,24 @@ static int dw_rd_sleb(const u8 **pp, const u8 *end, s64 *out)
 
 	while (*pp < end) {
 		u8 b = *(*pp)++;
-		u8 payload = b & 0x7f;
+		u8 payload = b & DW_LEB_PAYLOAD_MASK;
 
-		if (shift == 63 && payload != 0 && payload != 0x7f)
+		if (shift == DW_LEB_TOP_SHIFT && payload != 0 &&
+		    payload != DW_LEB_PAYLOAD_MASK) {
 			return -EINVAL;
+		}
 		v |= (u64)payload << shift;
-		if (!(b & 0x80)) {
-			if (b & 0x40)
-				v |= ~0ULL << (shift + 7 < 64 ? shift + 7 : 63);
+		if (!(b & DW_LEB_CONT_BIT)) {
+			if (b & DW_LEB_SIGN_BIT) {
+				v |= ~0ULL << (shift + 7 < 64 ? shift + 7 :
+					       DW_LEB_TOP_SHIFT);
+			}
 			*out = (s64)v;
 			return 0;
 		}
-		if (shift == 63)
+		if (shift == DW_LEB_TOP_SHIFT) {
 			return -EINVAL;
+		}
 		shift += 7;
 	}
 	return -EINVAL;
@@ -173,18 +212,21 @@ static int dw_add_member(struct ti_dw_struct *s, const char *name,
 		u32 ncap = s->cap ? s->cap * 2 : 8;
 		struct ti_dw_member *nm;
 
-		if (ncap > TI_DW_MAX_MEMBERS)
+		if (ncap > TI_DW_MAX_MEMBERS) {
 			return -ENOSPC;
+		}
 		nm = krealloc(s->m, ncap * sizeof(*nm), GFP_KERNEL);
-		if (!nm)
+		if (!nm) {
 			return -ENOMEM;
+		}
 		s->m = nm;
 		s->cap = ncap;
 	}
 	m = &s->m[s->n];
 	m->name = kstrdup(name, GFP_KERNEL);
-	if (!m->name)
+	if (!m->name) {
 		return -ENOMEM;
+	}
 	m->bit_off = bit_off;
 	m->bit_sz = bit_sz;
 	s->n++;
@@ -197,12 +239,14 @@ static int dw_add_struct(struct ti_dw *dw, const char *name,
 	struct ti_dw_struct *s;
 
 	*out = NULL;
-	if (dw->cnt >= TI_DW_MAX_STRUCT)
+	if (dw->cnt >= TI_DW_MAX_STRUCT) {
 		return -ENOSPC;
+	}
 	s = &dw->st[dw->cnt];
 	s->name = kstrdup(name, GFP_KERNEL);
-	if (!s->name)
+	if (!s->name) {
 		return -ENOMEM;
+	}
 	s->m = kcalloc(8, sizeof(*s->m), GFP_KERNEL);
 	if (!s->m) {
 		kfree(s->name);
@@ -217,8 +261,9 @@ static int dw_add_struct(struct ti_dw *dw, const char *name,
 
 static const char *dw_str_at(const struct ti_dw *dw, u32 off)
 {
-	if (off >= dw->str_sz)
+	if (off >= dw->str_sz) {
 		return "";
+	}
 	return (const char *)dw->str + off;
 }
 
@@ -266,38 +311,47 @@ static const u8 *dw_abbrev_find(const struct dw_die_ctx *dc, u64 code,
 		u32 nattrs = 0;
 		u32 i;
 
-		if (dw_rd_uleb(&ap, dc->abbrev_end, &c))
+		if (dw_rd_uleb(&ap, dc->abbrev_end, &c)) {
 			return NULL;
-		if (!c)
+		}
+		if (!c) {
 			break;
-		if (dw_rd_uleb(&ap, dc->abbrev_end, &tag))
+		}
+		if (dw_rd_uleb(&ap, dc->abbrev_end, &tag)) {
 			return NULL;
-		if (ap >= dc->abbrev_end)
+		}
+		if (ap >= dc->abbrev_end) {
 			break;
+		}
 		*hc_out = *ap++;
 		for (;;) {
 			u64 an, af;
 
 			if (dw_rd_uleb(&ap, dc->abbrev_end, &an) ||
-			    dw_rd_uleb(&ap, dc->abbrev_end, &af))
+			    dw_rd_uleb(&ap, dc->abbrev_end, &af)) {
 				return NULL;
-			if (!an && !af)
+			}
+			if (!an && !af) {
 				break;
-			if (nattrs >= TI_DW_MAX_ATTRS)
+			}
+			if (nattrs >= TI_DW_MAX_ATTRS) {
 				return NULL;
+			}
 			attrs[nattrs][0] = (u32)an;
 			attrs[nattrs][1] = (u32)af;
 			implicit[nattrs] = 0;
 			if (af == DW_FORM_implicit_const &&
-			    dw_rd_sleb(&ap, dc->abbrev_end, &implicit[nattrs]))
+			    dw_rd_sleb(&ap, dc->abbrev_end, &implicit[nattrs])) {
 				return NULL;
+			}
 			nattrs++;
 		}
 		if (c == code) {
 			*tag_out = tag;
 			*nattrs_out = nattrs;
-			for (i = nattrs; i < TI_DW_MAX_ATTRS; i++)
+			for (i = nattrs; i < TI_DW_MAX_ATTRS; i++) {
 				implicit[i] = 0;
+			}
 			return ap;
 		}
 	}
@@ -330,17 +384,20 @@ static int dw_die_read(const struct dw_die_ctx *dc, const u8 **pp,
 	u32 i;
 
 	memset(o, 0, sizeof(*o));
-	if (p >= end)
+	if (p >= end) {
 		return 0;
-	if (dw_rd_uleb(&p, end, &code))
+	}
+	if (dw_rd_uleb(&p, end, &code)) {
 		return -EINVAL;
+	}
 	if (!code) {
 		*pp = p;
 		return 0;
 	}
 	if (!dw_abbrev_find(dc, code, &o->tag, &o->has_children, attrs,
-			    implicit, &nattrs))
+			    implicit, &nattrs)) {
 		return -EINVAL;
+	}
 
 	for (i = 0; i < nattrs; i++) {
 		u32 an = attrs[i][0];
@@ -355,61 +412,70 @@ static int dw_die_read(const struct dw_die_ctx *dc, const u8 **pp,
 			if (dw_rd_uleb(&p, end, &indirect_form) ||
 			    indirect_form > U32_MAX ||
 			    indirect_form == DW_FORM_indirect ||
-			    indirect_form == DW_FORM_implicit_const)
+			    indirect_form == DW_FORM_implicit_const) {
 				return -EINVAL;
+			}
 			af = indirect_form;
 		}
 		switch (af) {
 		case DW_FORM_addr:
-			if ((size_t)(end - p) < 8)
+			if ((size_t)(end - p) < 8) {
 				return -EINVAL;
+			}
 			p += 8;
 			break;
 		case DW_FORM_data1:
-			if ((size_t)(end - p) < 1)
+			if ((size_t)(end - p) < 1) {
 				return -EINVAL;
+			}
 			v = *p++;
 			val_ok = true;
 			break;
 		case DW_FORM_data2:
-			if ((size_t)(end - p) < 2)
+			if ((size_t)(end - p) < 2) {
 				return -EINVAL;
+			}
 			v = dw_rd16(p);
 			p += 2;
 			val_ok = true;
 			break;
 		case DW_FORM_data4:
-			if ((size_t)(end - p) < 4)
+			if ((size_t)(end - p) < 4) {
 				return -EINVAL;
+			}
 			v = dw_rd32(p);
 			p += 4;
 			val_ok = true;
 			break;
 		case DW_FORM_data8:
-			if ((size_t)(end - p) < 8)
+			if ((size_t)(end - p) < 8) {
 				return -EINVAL;
+			}
 			v = dw_rd64(p);
 			p += 8;
 			val_ok = true;
 			break;
 		case DW_FORM_flag:
-			if ((size_t)(end - p) < 1)
+			if ((size_t)(end - p) < 1) {
 				return -EINVAL;
+			}
 			v = *p++;
 			break;
 		case DW_FORM_flag_present:
 			v = 1;
 			break;
 		case DW_FORM_udata:
-			if (dw_rd_uleb(&p, end, &v))
+			if (dw_rd_uleb(&p, end, &v)) {
 				return -EINVAL;
+			}
 			val_ok = true;
 			break;
 		case DW_FORM_sdata: {
 			s64 sv;
 
-			if (dw_rd_sleb(&p, end, &sv))
+			if (dw_rd_sleb(&p, end, &sv)) {
 				return -EINVAL;
+			}
 			v = (u64)sv;
 			val_ok = true;
 			break;
@@ -420,15 +486,18 @@ static int dw_die_read(const struct dw_die_ctx *dc, const u8 **pp,
 			break;
 		case DW_FORM_string:
 			s = (const char *)p;
-			while (p < end && *p)
+			while (p < end && *p) {
 				p++;
-			if (p == end)
+			}
+			if (p == end) {
 				return -EINVAL;
+			}
 			p++;
 			break;
 		case DW_FORM_strp:
-			if ((size_t)(end - p) < 4)
+			if ((size_t)(end - p) < 4) {
 				return -EINVAL;
+			}
 			v = dw_rd32(p);
 			p += 4;
 			s = dw_str_at(dw, (u32)v);
@@ -436,8 +505,9 @@ static int dw_die_read(const struct dw_die_ctx *dc, const u8 **pp,
 		case DW_FORM_strx: {
 			u64 idx;
 
-			if (dw_rd_uleb(&p, end, &idx))
+			if (dw_rd_uleb(&p, end, &idx)) {
 				return -EINVAL;
+			}
 			s = dw_strx_at(dc, dw, idx);
 			break;
 		}
@@ -448,14 +518,16 @@ static int dw_die_read(const struct dw_die_ctx *dc, const u8 **pp,
 			u32 len = af == DW_FORM_strx1 ? 1 :
 				  af == DW_FORM_strx2 ? 2 : 4;
 
-			if ((size_t)(end - p) < len)
+			if ((size_t)(end - p) < len) {
 				return -EINVAL;
-			if (len == 1)
+			}
+			if (len == 1) {
 				idx = *p;
-			else if (len == 2)
+			} else if (len == 2) {
 				idx = dw_rd16(p);
-			else
+			} else {
 				idx = dw_rd32(p);
+			}
 			p += len;
 			s = dw_strx_at(dc, dw, idx);
 			break;
@@ -463,8 +535,9 @@ static int dw_die_read(const struct dw_die_ctx *dc, const u8 **pp,
 		case DW_FORM_addrx:
 		case DW_FORM_loclistx:
 		case DW_FORM_rnglistx:
-			if (dw_rd_uleb(&p, end, &v))
+			if (dw_rd_uleb(&p, end, &v)) {
 				return -EINVAL;
+			}
 			break;
 		case DW_FORM_addrx1:
 		case DW_FORM_addrx2:
@@ -472,43 +545,50 @@ static int dw_die_read(const struct dw_die_ctx *dc, const u8 **pp,
 			u32 len = af == DW_FORM_addrx1 ? 1 :
 				  af == DW_FORM_addrx2 ? 2 : 4;
 
-			if ((size_t)(end - p) < len)
+			if ((size_t)(end - p) < len) {
 				return -EINVAL;
+			}
 			p += len;
 			break;
 		}
 		case DW_FORM_block1: {
 			u32 len;
 
-			if ((size_t)(end - p) < 1)
+			if ((size_t)(end - p) < 1) {
 				return -EINVAL;
+			}
 			len = *p++;
-			if (len > (size_t)(end - p))
+			if (len > (size_t)(end - p)) {
 				return -EINVAL;
+			}
 			p += len;
 			break;
 		}
 		case DW_FORM_block2: {
 			u32 len;
 
-			if ((size_t)(end - p) < 2)
+			if ((size_t)(end - p) < 2) {
 				return -EINVAL;
+			}
 			len = dw_rd16(p);
 			p += 2;
-			if (len > (size_t)(end - p))
+			if (len > (size_t)(end - p)) {
 				return -EINVAL;
+			}
 			p += len;
 			break;
 		}
 		case DW_FORM_block4: {
 			u32 len;
 
-			if ((size_t)(end - p) < 4)
+			if ((size_t)(end - p) < 4) {
 				return -EINVAL;
+			}
 			len = dw_rd32(p);
 			p += 4;
-			if (len > (size_t)(end - p))
+			if (len > (size_t)(end - p)) {
 				return -EINVAL;
+			}
 			p += len;
 			break;
 		}
@@ -516,8 +596,9 @@ static int dw_die_read(const struct dw_die_ctx *dc, const u8 **pp,
 			u64 len;
 
 			if (dw_rd_uleb(&p, end, &len) ||
-			    len > (size_t)(end - p))
+			    len > (size_t)(end - p)) {
 				return -EINVAL;
+			}
 			p += len;
 			break;
 		}
@@ -529,29 +610,35 @@ static int dw_die_read(const struct dw_die_ctx *dc, const u8 **pp,
 			bool expr_bad = false;
 
 			if (dw_rd_uleb(&p, end, &len) ||
-			    len > (size_t)(end - p))
+			    len > (size_t)(end - p)) {
 				return -EINVAL;
+			}
 			expr_end = p + len;
 			e = p;
 			while (e < expr_end) {
 				u8 op = *e++;
 				s64 sv;
 
-				if (op == 0x23 || op == 0x10) {
-					if (dw_rd_uleb(&e, expr_end, &v))
+				if (op == DW_OP_plus_uconst ||
+				    op == DW_OP_constu) {
+					if (dw_rd_uleb(&e, expr_end, &v)) {
 						return -EINVAL;
+					}
 					expr_val_ok = true;
-				} else if (op == 0x11) {
-					if (dw_rd_sleb(&e, expr_end, &sv))
+				} else if (op == DW_OP_consts) {
+					if (dw_rd_sleb(&e, expr_end, &sv)) {
 						return -EINVAL;
+					}
 					v = (u64)sv;
 					expr_val_ok = true;
-				} else if (op == 0x03) {
-					if ((size_t)(expr_end - e) < 8)
+				} else if (op == DW_OP_addr) {
+					if ((size_t)(expr_end - e) < 8) {
 						return -EINVAL;
+					}
 					e += 8;
-				} else if (op >= 0x30 && op <= 0x4f) {
-					v = op - 0x30;
+				} else if (op >= DW_OP_lit0 &&
+					   op <= DW_OP_lit31) {
+					v = op - DW_OP_lit0;
 					expr_val_ok = true;
 				} else {
 					expr_bad = true;
@@ -564,47 +651,56 @@ static int dw_die_read(const struct dw_die_ctx *dc, const u8 **pp,
 		}
 		case DW_FORM_ref_addr:
 		case DW_FORM_line_strp:
-			if ((size_t)(end - p) < 4)
+			if ((size_t)(end - p) < 4) {
 				return -EINVAL;
+			}
 			p += 4;
 			break;
 		case DW_FORM_data16:
-			if ((size_t)(end - p) < 16)
+			if ((size_t)(end - p) < 16) {
 				return -EINVAL;
+			}
 			p += 16;
 			break;
 		case DW_FORM_ref_sig8:
-			if ((size_t)(end - p) < 8)
+			if ((size_t)(end - p) < 8) {
 				return -EINVAL;
+			}
 			p += 8;
 			break;
 		case DW_FORM_ref1:
-			if ((size_t)(end - p) < 1)
+			if ((size_t)(end - p) < 1) {
 				return -EINVAL;
+			}
 			p++;
 			break;
 		case DW_FORM_ref2:
-			if ((size_t)(end - p) < 2)
+			if ((size_t)(end - p) < 2) {
 				return -EINVAL;
+			}
 			p += 2;
 			break;
 		case DW_FORM_ref4:
-			if ((size_t)(end - p) < 4)
+			if ((size_t)(end - p) < 4) {
 				return -EINVAL;
+			}
 			p += 4;
 			break;
 		case DW_FORM_ref8:
-			if ((size_t)(end - p) < 8)
+			if ((size_t)(end - p) < 8) {
 				return -EINVAL;
+			}
 			p += 8;
 			break;
 		case DW_FORM_ref_udata:
-			if (dw_rd_uleb(&p, end, &v))
+			if (dw_rd_uleb(&p, end, &v)) {
 				return -EINVAL;
+			}
 			break;
 		case DW_FORM_sec_offset:
-			if ((size_t)(end - p) < 4)
+			if ((size_t)(end - p) < 4) {
 				return -EINVAL;
+			}
 			v = dw_rd32(p);
 			p += 4;
 			break;
@@ -612,9 +708,9 @@ static int dw_die_read(const struct dw_die_ctx *dc, const u8 **pp,
 			return -EINVAL;
 		}
 
-		if (an == DW_AT_name)
+		if (an == DW_AT_name) {
 			o->name = s;
-		else if (an == DW_AT_data_member_location && val_ok) {
+		} else if (an == DW_AT_data_member_location && val_ok) {
 			o->dml = v;
 			o->dml_set = 1;
 		} else if (an == DW_AT_data_bit_offset) {
@@ -655,29 +751,35 @@ static int dw_member_fill(const struct dw_die_out *o, u32 *bit_off,
 		u64 rel_off;
 
 		if (o->byte_sz > (U64_MAX >> 3) ||
-		    o->dml > (U64_MAX >> 3))
+		    o->dml > (U64_MAX >> 3)) {
 			return -EINVAL;
+		}
 		byte_bits = o->byte_sz * 8;
 		if (o->bit_off > byte_bits ||
-		    o->bs > byte_bits - o->bit_off)
+		    o->bs > byte_bits - o->bit_off) {
 			return -EINVAL;
+		}
 		dml_bits = o->dml * 8;
 		rel_off = byte_bits - o->bit_off - o->bs;
-		if (rel_off > U64_MAX - dml_bits)
+		if (rel_off > U64_MAX - dml_bits) {
 			return -EINVAL;
+		}
 		bo = dml_bits + rel_off;
 	} else if (o->dml_set) {
-		if (o->dml > (U64_MAX >> 3))
+		if (o->dml > (U64_MAX >> 3)) {
 			return -EINVAL;
+		}
 		bo = o->dml * 8;
 	}
 	if (o->bs_set) {
-		if (o->bs > U32_MAX)
+		if (o->bs > U32_MAX) {
 			return -EINVAL;
+		}
 		bs = (u32)o->bs;
 	}
-	if (bo > U32_MAX)
+	if (bo > U32_MAX) {
 		return -EINVAL;
+	}
 	*bit_off = (u32)bo;
 	*bit_sz = bs;
 	return 0;
@@ -696,32 +798,37 @@ static int dw_walk(struct ti_dw *dw, const struct dw_die_ctx *dc_in,
 		int ret;
 
 		ret = dw_die_read(&dc, &p, end, dw, &o);
-		if (ret < 0)
+		if (ret < 0) {
 			return ret;
+		}
 		if (ret == 0) {
 			/* null DIE: marks end of children */
 			*pp = p;
 			return 0;
 		}
-		if (o.str_off_base_set)
+		if (o.str_off_base_set) {
 			dc.str_off_base = (u32)o.str_off_base;
+		}
 		if (o.tag == DW_TAG_structure_type && o.name && !o.is_decl) {
 			ret = dw_add_struct(dw, o.name, &child);
-			if (ret == -ENOMEM)
+			if (ret == -ENOMEM) {
 				return ret;
+			}
 		} else if (o.tag == DW_TAG_member && parent && o.name) {
 			u32 bit_off;
 			u32 bit_sz;
 
 			if (!dw_member_fill(&o, &bit_off, &bit_sz)) {
 				ret = dw_add_member(parent, o.name, bit_off, bit_sz);
-				if (ret == -ENOMEM)
+				if (ret == -ENOMEM) {
 					return ret;
+				}
 			}
 		}
 		if (o.has_children) {
-			if (depth > 16)
+			if (depth > TI_DW_MAX_DEPTH) {
 				return -ELOOP;
+			}
 			ret = dw_walk(dw, &dc, &p, end, child, depth + 1);
 			if (ret) {
 				*pp = p;
@@ -744,8 +851,9 @@ static int dw_find_elf(const u8 *btf, u8 *buf, const u8 **elf_out)
 		unsigned long start;
 		u32 len;
 
-		if (pos < TI_DW_CHUNK)
+		if (pos < TI_DW_CHUNK) {
 			break;
+		}
 		if (pos & (TI_DW_CHUNK - 1)) {
 			start = pos & ~(unsigned long)(TI_DW_CHUNK - 1);
 			len = pos - start;
@@ -766,15 +874,18 @@ static int dw_find_elf(const u8 *btf, u8 *buf, const u8 **elf_out)
 		for (i = len; i >= 4; i--) {
 			if (buf[i - 4] == 0x7f && buf[i - 3] == 'E' &&
 			    buf[i - 2] == 'L' && buf[i - 1] == 'F') {
-				u8 eh[0x40];
+				u8 eh[DW_ELF_EHDR_SZ];
 				const u8 *cand = (const u8 *)start + i - 4;
 
-				if (ti_safe_read(eh, cand, sizeof(eh)))
+				if (ti_safe_read(eh, cand, sizeof(eh))) {
 					continue;
-				if (eh[4] != 2 || eh[5] != 1 ||
-				    dw_rd16(eh + 0x10) != 1 ||
-				    dw_rd16(eh + 0x12) != 183)
+				}
+				if (eh[4] != DW_ELF_CLASS_64 ||
+				    eh[5] != DW_ELF_DATA_LSB ||
+				    dw_rd16(eh + 0x10) != DW_ET_REL ||
+				    dw_rd16(eh + 0x12) != DW_EM_AARCH64) {
 					continue;
+				}
 				*elf_out = cand;
 				return 0;
 			}
@@ -790,7 +901,7 @@ static int dw_sec_find(const u8 *elf, const void *btf_data, const char *want,
 {
 	const u8 *btf = btf_data;
 	u8 *shstr;
-	u8 buf[0x40];
+	u8 buf[DW_ELF_EHDR_SZ];
 	u16 shnum;
 	u16 shstrndx;
 	u64 shoff;
@@ -805,35 +916,44 @@ static int dw_sec_find(const u8 *elf, const void *btf_data, const char *want,
 	int btf_found = 0;
 	int ret = -ENOENT;
 
-	if (ti_safe_read(buf, elf, 0x40))
+	if (ti_safe_read(buf, elf, DW_ELF_EHDR_SZ)) {
 		return -ENOENT;
+	}
 	shoff = dw_rd64(buf + 0x28);
 	shentsz = dw_rd16(buf + 0x3a);
 	shnum = dw_rd16(buf + 0x3c);
 	shstrndx = dw_rd16(buf + 0x3e);
-	if (!shoff || !shnum || shentsz < 0x40 || shstrndx >= shnum)
+	if (!shoff || !shnum || shentsz < DW_ELF_EHDR_SZ ||
+	    shstrndx >= shnum) {
 		return -ENOENT;
+	}
 	if (shoff > TI_DW_SCAN * 2 ||
 	    (u64)shentsz * shnum > TI_DW_SCAN * 2 - shoff ||
 	    shoff > (u64)~0UL - (unsigned long)base ||
-	    (u64)shentsz * shnum > (u64)~0UL - (unsigned long)base - shoff)
+	    (u64)shentsz * shnum > (u64)~0UL - (unsigned long)base - shoff) {
 		return -ENOENT;
+	}
 
-	if (ti_safe_read(buf, base + shoff + (u64)shstrndx * shentsz, 0x40))
+	if (ti_safe_read(buf, base + shoff + (u64)shstrndx * shentsz,
+			 DW_ELF_EHDR_SZ)) {
 		return -ENOENT;
+	}
 	shstr_off = dw_rd64(buf + 0x18);
 	shstr_size64 = dw_rd64(buf + 0x20);
-	if (!shstr_size64 || shstr_size64 > 0x40000 ||
+	if (!shstr_size64 || shstr_size64 > DW_SHSTR_MAX ||
 	    shstr_off > (u64)~0UL - (unsigned long)base ||
-	    shstr_size64 > (u64)~0UL - (unsigned long)base - shstr_off)
+	    shstr_size64 > (u64)~0UL - (unsigned long)base - shstr_off) {
 		return -ENOENT;
+	}
 	shstr_size = shstr_size64;
 
 	shstr = kzalloc(shstr_size + 1, GFP_KERNEL);
-	if (!shstr)
+	if (!shstr) {
 		return -ENOMEM;
-	if (ti_safe_read(shstr, base + shstr_off, shstr_size))
+	}
+	if (ti_safe_read(shstr, base + shstr_off, shstr_size)) {
 		goto out;
+	}
 
 	for (j = 0; j < shnum; j++) {
 		u32 name_off;
@@ -842,24 +962,29 @@ static int dw_sec_find(const u8 *elf, const void *btf_data, const char *want,
 		u64 sh_off;
 		u64 sh_size;
 
-		if (ti_safe_read(buf, base + shoff + (u64)j * shentsz, 0x40))
+		if (ti_safe_read(buf, base + shoff + (u64)j * shentsz,
+				 DW_ELF_EHDR_SZ)) {
 			goto out;
+		}
 		name_off = dw_rd32(buf);
 		sh_addr = dw_rd64(buf + 0x10);
 		sh_off = dw_rd64(buf + 0x18);
 		sh_size = dw_rd64(buf + 0x20);
-		if (name_off >= shstr_size)
+		if (name_off >= shstr_size) {
 			continue;
+		}
 		name = (const char *)shstr + name_off;
 		if (!strcmp(name, ".BTF")) {
-			if (sh_addr != (unsigned long)btf)
+			if (sh_addr != (unsigned long)btf) {
 				goto out;
+			}
 			btf_found = 1;
 		}
-		if (sh_size > 0x1000000 || sh_size > U32_MAX ||
+		if (sh_size > DW_SEC_MAX || sh_size > U32_MAX ||
 		    sh_off > (u64)~0UL - (unsigned long)base ||
-		    sh_size > (u64)~0UL - (unsigned long)base - sh_off)
+		    sh_size > (u64)~0UL - (unsigned long)base - shoff) {
 			continue;
+		}
 
 		if (!strcmp(name, want) && !want_data) {
 			want_data = base + sh_off;
@@ -884,8 +1009,9 @@ static void *dw_dup(const void *src, u32 size)
 		kvfree(p);
 		return NULL;
 	}
-	if (p)
+	if (p) {
 		((u8 *)p)[size] = 0;
+	}
 	return p;
 }
 
@@ -897,29 +1023,47 @@ static int dw_rela_apply(const void *rela, u32 rela_sz, u8 *sec, u32 sec_sz)
 	int ret = 0;
 
 	rbuf = kvmalloc(rela_sz, GFP_KERNEL);
-	if (!rbuf)
+	if (!rbuf) {
 		return -ENOMEM;
+	}
 	if (ti_safe_read(rbuf, rela, rela_sz)) {
 		ret = -EIO;
 		goto out;
 	}
-	n = rela_sz / 24;
+	n = rela_sz / DW_RELA_ENT_SZ;
 	for (i = 0; i < n; i++) {
-		u64 off = dw_rd64(rbuf + (u64)i * 24);
-		u64 info = dw_rd64(rbuf + (u64)i * 24 + 8);
-		u64 add = dw_rd64(rbuf + (u64)i * 24 + 16);
+		u64 off = dw_rd64(rbuf + (u64)i * DW_RELA_ENT_SZ);
+		u64 info = dw_rd64(rbuf + (u64)i * DW_RELA_ENT_SZ + 8);
+		u64 add = dw_rd64(rbuf + (u64)i * DW_RELA_ENT_SZ + 16);
 		u32 type = info & 0xffffffff;
 
 		if (type == R_AARCH64_ABS32 && sec_sz >= 4 &&
-		    off <= sec_sz - 4)
+		    off <= sec_sz - 4) {
 			dw_wr32(sec + off, (u32)add);
-		else if (type == R_AARCH64_ABS64 && sec_sz >= 8 &&
-			 off <= sec_sz - 8)
+		} else if (type == R_AARCH64_ABS64 && sec_sz >= 8 &&
+			   off <= sec_sz - 8) {
 			dw_wr64(sec + off, add);
+		}
 	}
 out:
 	kvfree(rbuf);
 	return ret;
+}
+
+static void dw_free_sections(struct ti_dw *dw)
+{
+	kvfree(dw->stroff);
+	dw->stroff = NULL;
+	dw->stroff_sz = 0;
+	kvfree(dw->str);
+	dw->str = NULL;
+	dw->str_sz = 0;
+	kvfree(dw->abbrev);
+	dw->abbrev = NULL;
+	dw->abbrev_sz = 0;
+	kvfree(dw->info);
+	dw->info = NULL;
+	dw->info_sz = 0;
 }
 
 int ti_dw_capture(struct ti_dw *dw, const void *btf_data)
@@ -940,11 +1084,13 @@ int ti_dw_capture(struct ti_dw *dw, const void *btf_data)
 	const u8 *p;
 	const u8 *end;
 	struct dw_scratch *sc = NULL;
+	struct dw_die_ctx dc;
 	u8 *win = NULL;
 	int ret;
 
-	if (!dw || !btf_data)
+	if (!dw || !btf_data) {
 		return -EINVAL;
+	}
 	memset(dw, 0, sizeof(*dw));
 
 	win = kmalloc(TI_DW_CHUNK, GFP_KERNEL);
@@ -953,18 +1099,22 @@ int ti_dw_capture(struct ti_dw *dw, const void *btf_data)
 		goto out_err;
 	}
 	ret = dw_find_elf(btf_data, win, &elf);
-	if (ret)
+	if (ret) {
 		goto out_err;
+	}
 	ret = dw_sec_find(elf, btf_data, ".debug_info", &info, &info_sz);
-	if (ret)
+	if (ret) {
 		goto out_err;
+	}
 	ret = dw_sec_find(elf, btf_data, ".debug_abbrev", &abbrev,
 			  &abbrev_sz);
-	if (ret)
+	if (ret) {
 		goto out_err;
+	}
 	ret = dw_sec_find(elf, btf_data, ".debug_str", &str, &str_sz);
-	if (ret)
+	if (ret) {
 		goto out_err;
+	}
 	dw_sec_find(elf, btf_data, ".debug_str_offsets", &stroff,
 		    &stroff_sz);
 	dw_sec_find(elf, btf_data, ".rela.debug_info", &rela_info,
@@ -985,14 +1135,16 @@ int ti_dw_capture(struct ti_dw *dw, const void *btf_data)
 	dw->abbrev_sz = abbrev_sz;
 	dw->str_sz = str_sz;
 
-	/* ET_REL debug sections carry placeholder values where the linker
-	 * would write string offsets. apply the relocations: the addend is
-	 * the offset inside the referenced section. */
+	/*
+	 * ET_REL debug sections carry placeholder values where the linker
+	 * would write string offsets, apply relocations first
+	 */
 	if (rela_info && rela_info_sz) {
 		ret = dw_rela_apply(rela_info, rela_info_sz, dw->info,
 				    dw->info_sz);
-		if (ret)
+		if (ret) {
 			goto out_err;
+		}
 	}
 	if (stroff && stroff_sz) {
 		dw->stroff = dw_dup(stroff, stroff_sz);
@@ -1004,8 +1156,9 @@ int ti_dw_capture(struct ti_dw *dw, const void *btf_data)
 		if (rela_stroff && rela_stroff_sz) {
 			ret = dw_rela_apply(rela_stroff, rela_stroff_sz,
 					    dw->stroff, dw->stroff_sz);
-			if (ret)
+			if (ret) {
 				goto out_err;
+			}
 		}
 	}
 
@@ -1031,12 +1184,13 @@ int ti_dw_capture(struct ti_dw *dw, const void *btf_data)
 		u32 ab_off = 0;
 
 		p += 4;
-		if (unit_len == 0xffffffff) { /* DWARF64 unsupported */
+		if (unit_len == DW_UNIT_LEN_EXT) {
 			ret = -EOPNOTSUPP;
 			goto out_err;
 		}
-		if (!unit_len)
+		if (!unit_len) {
 			break;
+		}
 		if ((size_t)(end - p) < unit_len) {
 			ret = -EINVAL;
 			goto out_err;
@@ -1062,11 +1216,12 @@ int ti_dw_capture(struct ti_dw *dw, const void *btf_data)
 			}
 			unit_type = p[0];
 			addr_sz = p[1];
-			if (addr_sz != 8) {
+			if (addr_sz != DW_ADDR_SZ_64) {
 				ret = -EINVAL;
 				goto out_err;
 			}
-			if (unit_type != 0x01 && unit_type != 0x03) {
+			if (unit_type != DW_UT_COMPILE &&
+			    unit_type != DW_UT_PARTIAL) {
 				p = cu_end;
 				continue;
 			}
@@ -1079,7 +1234,7 @@ int ti_dw_capture(struct ti_dw *dw, const void *btf_data)
 				goto out_err;
 			}
 			ab_off = dw_rd32(p);
-			if (p[4] != 8) {
+			if (p[4] != DW_ADDR_SZ_64) {
 				ret = -EINVAL;
 				goto out_err;
 			}
@@ -1089,16 +1244,13 @@ int ti_dw_capture(struct ti_dw *dw, const void *btf_data)
 			ret = -EINVAL;
 			goto out_err;
 		}
-		{
-			struct dw_die_ctx dc = {
-				.abbrev = dw->abbrev + ab_off,
-				.abbrev_end = dw->abbrev + dw->abbrev_sz,
-				.sc = sc,
-			};
-
-			ret = dw_walk(dw, &dc, &p, cu_end, NULL, 0);
-			if (ret)
-				goto out_err;
+		memset(&dc, 0, sizeof(dc));
+		dc.abbrev = dw->abbrev + ab_off;
+		dc.abbrev_end = dw->abbrev + dw->abbrev_sz;
+		dc.sc = sc;
+		ret = dw_walk(dw, &dc, &p, cu_end, NULL, 0);
+		if (ret) {
+			goto out_err;
 		}
 		p = cu_end;
 	}
@@ -1109,18 +1261,7 @@ int ti_dw_capture(struct ti_dw *dw, const void *btf_data)
 		ret = -ENODATA;
 		goto out_err;
 	}
-	kvfree(dw->stroff);
-	dw->stroff = NULL;
-	dw->stroff_sz = 0;
-	kvfree(dw->str);
-	dw->str = NULL;
-	dw->str_sz = 0;
-	kvfree(dw->abbrev);
-	dw->abbrev = NULL;
-	dw->abbrev_sz = 0;
-	kvfree(dw->info);
-	dw->info = NULL;
-	dw->info_sz = 0;
+	dw_free_sections(dw);
 	return 0;
 
 out_err:
@@ -1134,21 +1275,20 @@ void ti_dw_free(struct ti_dw *dw)
 {
 	u32 i;
 
-	if (!dw)
+	if (!dw) {
 		return;
+	}
 	for (i = 0; i < dw->cnt; i++) {
 		u32 j;
 
 		kfree(dw->st[i].name);
-		for (j = 0; j < dw->st[i].n; j++)
+		for (j = 0; j < dw->st[i].n; j++) {
 			kfree(dw->st[i].m[j].name);
+		}
 		kfree(dw->st[i].m);
 	}
 	kfree(dw->st);
-	kvfree(dw->stroff);
-	kvfree(dw->str);
-	kvfree(dw->abbrev);
-	kvfree(dw->info);
+	dw_free_sections(dw);
 	memset(dw, 0, sizeof(*dw));
 }
 
@@ -1157,8 +1297,9 @@ static struct ti_dw_struct *dw_find(const struct ti_dw *dw, const char *sname)
 	u32 i;
 
 	for (i = 0; i < dw->cnt; i++) {
-		if (dw->st[i].name && !strcmp(dw->st[i].name, sname))
+		if (dw->st[i].name && !strcmp(dw->st[i].name, sname)) {
 			return &dw->st[i];
+		}
 	}
 	return NULL;
 }
@@ -1169,11 +1310,13 @@ int ti_dw_member_off(const struct ti_dw *dw, const char *sname,
 	struct ti_dw_struct *s;
 	u32 i;
 
-	if (!dw || !sname || !member || !bit_off || !bit_sz)
+	if (!dw || !sname || !member || !bit_off || !bit_sz) {
 		return -EINVAL;
+	}
 	s = dw_find(dw, sname);
-	if (!s)
+	if (!s) {
 		return -ENOENT;
+	}
 	for (i = 0; i < s->n; i++) {
 		if (s->m[i].name && !strcmp(s->m[i].name, member)) {
 			*bit_off = s->m[i].bit_off;
@@ -1190,14 +1333,17 @@ const char *ti_dw_member_name(const struct ti_dw *dw, const char *sname,
 	struct ti_dw_struct *s;
 	u32 i;
 
-	if (!dw || !sname)
+	if (!dw || !sname) {
 		return NULL;
+	}
 	s = dw_find(dw, sname);
-	if (!s)
+	if (!s) {
 		return NULL;
+	}
 	for (i = 0; i < s->n; i++) {
-		if (s->m[i].bit_off == bit_off && s->m[i].bit_sz == bit_sz)
+		if (s->m[i].bit_off == bit_off && s->m[i].bit_sz == bit_sz) {
 			return s->m[i].name;
+		}
 	}
 	return NULL;
 }
