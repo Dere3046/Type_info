@@ -12,8 +12,8 @@ kallrecon/doc/API.md). call find_kallsyms_base() first, then pass
 kallrecon_klp (the kernel's own kallsyms_lookup_name) or
 kallsyms_name_to_addr as ti_resolver.name_to_addr.
 
-kallrecon/lib/core.o and kallrecon/lib/anchor.o are linked into the
-module. only sprint_symbol is required from the kernel.
+all kallrecon objects listed in deps/KallRecon/deps.mk are linked
+into the module. only sprint_symbol is required from the kernel.
 
 lib is self contained and does not reference src. linking lib/*.o
 plus kallrecon suffices for a standalone LKM. src/main.c adds the
@@ -33,9 +33,9 @@ any resolver implementation can be swapped in.
 
 **int ti_init(struct ti_resolver *res)**
 
-the one call that starts everything. 0 on success. -ENOTSUPP when
-vmlinux BTF is unavailable; the anchor path is still used and the
-library keeps working.
+the one call that starts everything. 0 on success, including when
+vmlinux BTF is unavailable and the library uses degraded no-BTF mode.
+callers can check ti_btf_available() to see whether vmlinux BTF was parsed.
 
 **void ti_exit(void)**
 
@@ -255,7 +255,8 @@ find the captured BTF context of a loaded module. 0 when captured,
 void *arg)**
 
 walk the module list, call cb for each module. return cb's result to
-stop early. works on all kernels, with or without BTF.
+stop early. m->name is valid only for the duration of that callback
+invocation. works on all kernels, with or without BTF.
 
 ## Anchor scanning (CONFIG_TI_PUBLIC_ANCHOR)
 

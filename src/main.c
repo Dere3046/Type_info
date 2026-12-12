@@ -46,7 +46,7 @@ static int __init type_info_init(void)
 	ret = ti_init(&kr_res);
 	if (ret) {
 		pr_err("[type_info] init failed: %d\n", ret);
-		return 0;
+		return ret;
 	}
 
 	if (ti_btf_available())

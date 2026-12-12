@@ -8,7 +8,9 @@
 
 #include <linux/types.h>
 
-#define BTF_MAGIC	0xeB9F
+#define BTF_MAGIC		0xeB9F
+#define BTF_INFO_VALID_MASK	0x9f00ffffu
+#define BTF_MAX_TYPE_CNT	0xfffffu
 
 #define BTF_INFO_KIND(info)	(((info) >> 24) & 0x1f)
 #define BTF_INFO_VLEN(info)	((info) & 0xffff)
